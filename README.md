@@ -78,8 +78,8 @@ replaces only `cmd/infra-agent/components.go`. A plain `go build` without the ov
 nothing that requires the Collector and fails closed. After changing components, run `make tidy`.
 
 Release binaries use `VERSION=X.Y.Z make build-linux`, `CGO_ENABLED=0`, `-trimpath`, an empty build ID
-and no VCS stamping. CI for this repository must run sealed and secret-free, and must not publish
-artifacts.
+and no VCS stamping. CI logs for this repository are public and unsealed, so CI must stay secret-free, and it must not
+publish artifacts.
 
 ## Installation layout
 

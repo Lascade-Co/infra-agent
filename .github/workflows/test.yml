@@ -10,16 +10,13 @@ permissions:
 
 defaults:
   run:
-    shell: "seal-bash-e {0}"
+    shell: bash
 
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Seal job output
-        uses: Lascade-Co/actions/actions/seal@5bc5286391d635d3b8fa0a9c0a1a23fc61a07e5e # seal-v1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -32,5 +29,3 @@ jobs:
       - run: go test ./...
       - run: make test
       - run: make build-linux
-      - if: always()
-        uses: Lascade-Co/actions/actions/seal-upload@5bc5286391d635d3b8fa0a9c0a1a23fc61a07e5e # seal-v1

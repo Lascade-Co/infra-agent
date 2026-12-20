@@ -23,8 +23,7 @@ const (
 	releaseWorkflowPath = "../.github/workflows/release.yml"
 	testWorkflowPath    = "../.github/workflows/test.yml"
 	stableTagFilter     = "v[0-9]+.[0-9]+.[0-9]+"
-	sealAction          = "Lascade-Co/actions/actions/seal"
-	sealUploadAction    = "Lascade-Co/actions/actions/seal-upload"
+	sealActionPrefix    = "Lascade-Co/actions/actions/seal"
 	attestUses          = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 	// The exact agent-releases/<version>.yaml file format in the infrastructure repository.
 	manifestFormat = "version: %s\nsha256:\n  linux-amd64: %s\n  linux-arm64: %s\n"
@@ -149,7 +148,7 @@ func testPins(t *testing.T) map[string]string {
 			}
 		}
 	}
-	for _, name := range []string{sealAction, sealUploadAction, "actions/checkout", "actions/setup-go"} {
+	for _, name := range []string{"actions/checkout", "actions/setup-go"} {
 		if !fullSHAPin.MatchString(pins[name]) {
 			t.Fatalf("test.yml has no full-SHA pin for %s: %q", name, pins[name])
 		}
@@ -172,8 +171,8 @@ func releaseWorkflowViolations(wf workflowFile, pins map[string]string) []string
 	if !maps.Equal(wf.Permissions, map[string]string{"contents": "read"}) {
 		report("permissions: top level must be contents: read only, got %v", wf.Permissions)
 	}
-	if wf.Defaults.Run.Shell != "seal-bash-e {0}" {
-		report("shell: default must be sealed seal-bash-e, got %q", wf.Defaults.Run.Shell)
+	if wf.Defaults.Run.Shell != "bash" {
+		report("shell: default must be exactly bash (CI logs are public and unsealed), got %q", wf.Defaults.Run.Shell)
 	}
 	if len(wf.Jobs) != 1 {
 		report("jobs: want exactly the release job, got %v", slices.Sorted(maps.Keys(wf.Jobs)))
@@ -193,19 +192,16 @@ func releaseWorkflowViolations(wf workflowFile, pins map[string]string) []string
 	}
 
 	steps := job.Steps
-	if len(steps) < 2 {
-		return append(bad, "steps: missing seal steps")
+	if len(steps) == 0 {
+		return append(bad, "steps: release job has no steps")
 	}
-	first, last := steps[0], steps[len(steps)-1]
-	if first.Uses != pins[sealAction] || first.Run != "" || first.With != nil || first.Env != nil || first.If != "" {
-		report("seal: first step must be the bare seal action %s, got %q", pins[sealAction], first.Uses)
-	}
-	if last.Uses != pins[sealUploadAction] || last.If != "always()" || last.With != nil || last.Env != nil {
-		report("seal: last step must be %s with if: always(), got %q if %q", pins[sealUploadAction], last.Uses, last.If)
+	for i, step := range steps {
+		if strings.HasPrefix(step.Uses, sealActionPrefix) {
+			report("step %d (%s): the seal actions are not used; CI logs are public", i+1, step.Name)
+		}
 	}
 
 	allowed := map[string]bool{
-		pins[sealAction]: true, pins[sealUploadAction]: true,
 		pins["actions/checkout"]: true, pins["actions/setup-go"]: true, attestUses: true,
 	}
 	var attested []string
@@ -263,10 +259,10 @@ func releaseWorkflowViolations(wf workflowFile, pins map[string]string) []string
 		}
 	}
 
-	// Only the seal upload is conditional: every check runs and fails the job.
-	for i, step := range steps[:len(steps)-1] {
+	// No step is conditional: every check runs and fails the job.
+	for i, step := range steps {
 		if step.If != "" {
-			report("step %d (%s): only the final seal upload may have if:", i+1, step.Name)
+			report("step %d (%s): no step may have if:", i+1, step.Name)
 		}
 	}
 
@@ -364,7 +360,7 @@ func TestReleaseWorkflowPolicyRejects(t *testing.T) {
 	}
 	lastRun := func(wf *workflowFile) *workflowStep {
 		steps := wf.Jobs["release"].Steps
-		return &steps[len(steps)-2]
+		return &steps[len(steps)-1]
 	}
 	setJob := func(wf *workflowFile, edit func(*workflowJob)) {
 		job := wf.Jobs["release"]
@@ -404,13 +400,23 @@ func TestReleaseWorkflowPolicyRejects(t *testing.T) {
 		}, "permissions: release job"},
 		{"no environment", func(wf *workflowFile) { setJob(wf, func(j *workflowJob) { j.Environment = "" }) }, "environment:"},
 		{"self-hosted", func(wf *workflowFile) { setJob(wf, func(j *workflowJob) { j.RunsOn = "self-hosted" }) }, "runner:"},
-		{"unsealed shell", func(wf *workflowFile) { wf.Defaults.Run.Shell = "bash" }, "shell:"},
-		{"seal not first", func(wf *workflowFile) {
-			setJob(wf, func(j *workflowJob) { j.Steps = j.Steps[1:] })
-		}, "seal: first"},
-		{"seal upload not always", func(wf *workflowFile) {
-			setJob(wf, func(j *workflowJob) { j.Steps[len(j.Steps)-1].If = "success()" })
-		}, "seal: last"},
+		{"sealed shell", func(wf *workflowFile) { wf.Defaults.Run.Shell = "seal-bash-e {0}" }, "shell:"},
+		{"other shell", func(wf *workflowFile) { wf.Defaults.Run.Shell = "bash -e {0}" }, "shell:"},
+		{"seal step added", func(wf *workflowFile) {
+			setJob(wf, func(j *workflowJob) {
+				seal := workflowStep{Name: "Seal job output", Uses: sealActionPrefix + "@" + strings.Repeat("c", 40)}
+				j.Steps = append([]workflowStep{seal}, j.Steps...)
+			})
+		}, "seal actions are not used"},
+		{"seal upload added", func(wf *workflowFile) {
+			setJob(wf, func(j *workflowJob) {
+				upload := workflowStep{Name: "Upload", Uses: sealActionPrefix + "-upload@" + strings.Repeat("c", 40)}
+				j.Steps = append(j.Steps, upload)
+			})
+		}, "seal actions are not used"},
+		{"final step conditional", func(wf *workflowFile) {
+			setJob(wf, func(j *workflowJob) { j.Steps[len(j.Steps)-1].If = "always()" })
+		}, "no step may have if:"},
 		{"moving attest tag", func(wf *workflowFile) { stepWith(wf, "actions/attest").Uses = "actions/attest@v4" }, "approved full-SHA pin"},
 		{"checkout pin differs from test.yml", func(wf *workflowFile) {
 			stepWith(wf, "actions/checkout").Uses = "actions/checkout@" + strings.Repeat("a", 40)
@@ -450,8 +456,8 @@ func TestReleaseWorkflowPolicyRejects(t *testing.T) {
 			step := lastRun(wf)
 			step.Run = strings.Replace(step.Run, " infra-agent-linux-arm64.sigstore.json", "", 1)
 		}, "assets=("},
-		{"conditional check", func(wf *workflowFile) { runStep(wf, preflightStep).If = "github.event.forced == false" }, "only the final seal upload may have if:"},
-		{"conditional attest", func(wf *workflowFile) { stepWith(wf, "actions/attest").If = "success()" }, "only the final seal upload may have if:"},
+		{"conditional check", func(wf *workflowFile) { runStep(wf, preflightStep).If = "github.event.forced == false" }, "no step may have if:"},
+		{"conditional attest", func(wf *workflowFile) { stepWith(wf, "actions/attest").If = "success()" }, "no step may have if:"},
 		{"forced tag accepted", func(wf *workflowFile) { drop(wf, preflightStep, " and .forced == false") }, "preflight: missing"},
 		{"workflow commit unchecked", func(wf *workflowFile) {
 			drop(wf, preflightStep, `[[ "$GITHUB_WORKFLOW_SHA" == "$commit" ]] || fail`)
@@ -575,6 +581,31 @@ func TestReleaseWorkflowManifestProgram(t *testing.T) {
 	for _, version := range []string{"v1.2.3", "latest", "1.2.3-rc.1"} {
 		if out, err := run(version); err == nil || out != "" {
 			t.Errorf("version %q: want failure and no manifest, got %q, %v", version, out, err)
+		}
+	}
+}
+
+// test.yml runs the same unsealed policy: plain bash and no seal actions.
+func TestTestWorkflowIsUnsealed(t *testing.T) {
+	data, err := os.ReadFile(testWorkflowPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf, err := decodeWorkflow(data, true)
+	if err != nil {
+		t.Fatalf("test workflow: %v", err)
+	}
+	if wf.Defaults.Run.Shell != "bash" {
+		t.Errorf("test.yml default shell must be exactly bash, got %q", wf.Defaults.Run.Shell)
+	}
+	for name, job := range wf.Jobs {
+		for i, step := range job.Steps {
+			if strings.HasPrefix(step.Uses, sealActionPrefix) {
+				t.Errorf("%s step %d: the seal actions are not used", name, i+1)
+			}
+			if step.If != "" {
+				t.Errorf("%s step %d: no step may have if:", name, i+1)
+			}
 		}
 	}
 }

@@ -20,7 +20,7 @@ Before building, it refuses to continue unless:
 
 - the push created the tag (a forced update or a deletion is refused), the tag matches `vX.Y.Z` without leading
   zeros or suffixes, and the version has at most 32 characters. A tag that was deleted and created again still
-  looks newly created to this check; only the tag ruleset (setting 5) prevents that. The infrastructure verifier
+  looks newly created to this check; only the tag ruleset (setting 4) prevents that. The infrastructure verifier
   still pins the commit the tag points to when it downloads;
 - the repository is `Lascade-Co/infra-agent` and the runner is GitHub-hosted;
 - the run's commit, the tag's commit and the commit of this workflow file are the same commit, and that commit is
@@ -47,16 +47,16 @@ After publishing (still not latest), the release must report `immutable: true` w
 fails and the release must not be pinned.
 
 The job holds only the job token: `contents: write` for the release, `id-token: write` and
-`attestations: write` for provenance. It uses no repository or environment secrets. Its output is sealed like
-`test.yml`.
+`attestations: write` for provenance. It uses no repository or environment secrets. Its logs are public (unsealed), like
+`test.yml`, so nothing in them may be secret.
 
 ## Repository settings required before the first release
 
 Enable all of these before pushing the first tag, then check them with the commands in the
 [checklist](#checking-the-settings).
 
-Only settings 1–3 fail closed: without them the workflow stops, or the infrastructure verifier rejects what it
-published. **Settings 4–7 are not detected. Check them by hand.** Without them a release still publishes and still
+Only settings 1–2 fail closed: without them the workflow stops, or the infrastructure verifier rejects what it
+published. **Settings 3–6 are not detected. Check them by hand.** Without them a release still publishes and still
 passes the verifier, but without the review and tag protections it is meant to have:
 
 - If the `release` environment does not exist, GitHub creates it unprotected when the job first references it,
@@ -67,24 +67,22 @@ passes the verifier, but without the review and tag protections it is meant to h
 
 1. **Public repository.** Attestations then use the public-good Sigstore instance, and the apply job reads
    release metadata and assets anonymously.
-2. **Sealed CI key.** `.github/seal/repo-key.pub` must be committed. `test.yml` already needs it, and without it
-   the first step of every job fails.
-3. **Release immutability.** Settings → General → Releases → enable release immutability, or enforce it for the
+2. **Release immutability.** Settings → General → Releases → enable release immutability, or enforce it for the
    organization. Assets and the tag of a published release can then never change.
-4. **Protected `release` environment.** Settings → Environments → `release`:
+3. **Protected `release` environment.** Settings → Environments → `release`:
    - required reviewers are the release maintainers, with "Prevent self-review" on, so whoever pushes the tag
      cannot approve the run alone;
    - deployment branches and tags: selected tags only, with the tag rule `v*.*.*`;
    - administrators may not bypass the protection rules;
    - no environment secrets or variables.
-5. **Tag rulesets** for tags matching `v*`, both active:
+4. **Tag rulesets** for tags matching `v*`, both active:
    - one restricts creations, with only the release maintainers on its bypass list;
    - one restricts updates and deletions and blocks force pushes, with an empty bypass list. A bypass actor
      bypasses every rule in its ruleset, so keep these two separate.
-6. **Default branch ruleset.** Require pull requests with review and the passing `test` check, and block force
+5. **Default branch ruleset.** Require pull requests with review and the passing `test` check, and block force
    pushes and deletion. The workflow only checks that the tagged commit is in that history, so this rule is what
    makes the released code reviewed. It also covers changes to `.github/workflows/release.yml`.
-7. **Actions settings.** Read-only default workflow permissions, and Actions may not approve pull requests.
+6. **Actions settings.** Read-only default workflow permissions, and Actions may not approve pull requests.
    Allow only GitHub-owned actions and `Lascade-Co/actions`. Require full-length commit SHA pins.
 
 ### Checking the settings
@@ -99,13 +97,10 @@ b=$(gh api "repos/$r" --jq .default_branch)
 # 1. Prints "public".
 gh api "repos/$r" --jq .visibility
 
-# 2. Prints the key path. Run it on the default branch; a 404 means the key is missing.
-gh api "repos/$r/contents/.github/seal/repo-key.pub?ref=$b" --jq .path
-
-# 3. Prints "enabled": true. A 404 means immutability is off.
+# 2. Prints "enabled": true. A 404 means immutability is off.
 gh api "repos/$r/immutable-releases"
 
-# 4. Expect one required_reviewers rule with prevent_self_review true and the intended reviewers,
+# 3. Expect one required_reviewers rule with prevent_self_review true and the intended reviewers,
 #    and custom_branch_policies true.
 gh api "repos/$r/environments/release" \
   --jq '{rules: [.protection_rules[] | {type, prevent_self_review, reviewers: [.reviewers[]?.reviewer | .login // .slug]}],
@@ -118,18 +113,18 @@ gh api "repos/$r/environments/release/variables" --jq .total_count
 # Not in the REST API: in Settings → Environments → release, confirm that
 # "Allow administrators to bypass configured protection rules" is off.
 
-# 5. Expect two active tag rulesets covering refs/tags/v*: one with "creation" and only release
+# 4. Expect two active tag rulesets covering refs/tags/v*: one with "creation" and only release
 #    maintainers in bypass_actors, one with "update", "deletion" and "non_fast_forward" and no bypass_actors.
 for id in $(gh api "repos/$r/rulesets?targets=tag" --jq '.[].id'); do
   gh api "repos/$r/rulesets/$id" --jq '{name, enforcement, include: .conditions.ref_name.include,
     rules: [.rules[].type], bypass: [.bypass_actors[]? | {actor_type, actor_id, bypass_mode}]}'
 done
 
-# 6. Expect pull_request (required_approving_review_count of at least 1), required_status_checks
+# 5. Expect pull_request (required_approving_review_count of at least 1), required_status_checks
 #    including test, non_fast_forward and deletion.
 gh api "repos/$r/rules/branches/$b" --jq '[.[] | {type, parameters}]'
 
-# 7. Expect allowed_actions "selected" and sha_pinning_required true, then github_owned_allowed true with
+# 6. Expect allowed_actions "selected" and sha_pinning_required true, then github_owned_allowed true with
 #    only Lascade-Co/actions patterns, then default_workflow_permissions "read" and
 #    can_approve_pull_request_reviews false.
 gh api "repos/$r/actions/permissions"
@@ -159,7 +154,7 @@ Never reuse a version. Once a version is published, any fix needs the next patch
 - **Before the draft exists**, nothing was published. Fix the cause and re-run the failed job. Attestations from
   the failed attempt stay in the attestation store. They describe only bytes built from that same tagged commit.
 - **After the draft was created but before publishing**, the draft is not public and not immutable. Inspect the
-  sealed log, delete the draft in the GitHub UI, then re-run the job. The workflow never replaces an existing
+  log, delete the draft in the GitHub UI, then re-run the job. The workflow never replaces an existing
   release or asset.
 - **After publishing**, if the final check fails, do not pin the release. Fix the setting (usually immutability)
   and release the next patch version.
