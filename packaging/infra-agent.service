@@ -1,0 +1,75 @@
+# Installed by the reviewed infra apply job. Pilot limits; measure before acceptance.
+[Unit]
+Description=infra-agent node monitoring
+Documentation=https://github.com/Lascade-Co/infra-agent
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=infra-agent
+Group=infra-agent
+ExecStart=/opt/infra-agent/current/infra-agent run --config /etc/infra-agent/config.yaml
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=20s
+WorkingDirectory=/var/lib/infra-agent/state
+
+# Resource limits: no swap dependency, bounded threads and descriptors.
+MemoryMax=96M
+MemoryHigh=80M
+MemorySwapMax=0
+Environment=GOMEMLIMIT=64MiB GOMAXPROCS=2 GODEBUG=madvdontneed=1
+TasksMax=64
+LimitNOFILE=1024
+LimitCORE=0
+CPUQuota=50%
+
+# Private writable state only; installed config and binaries are read-only.
+StateDirectory=infra-agent/state infra-agent/recordings
+StateDirectoryMode=0700
+# Readiness lives only for the current invocation: removed on every stop,
+# crash, OOM kill and failed start, and recreated empty before each start.
+RuntimeDirectory=infra-agent
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/run/containerd -/root
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module @raw-io @debug @cpu-emulation @obsolete @clock
+SystemCallErrorNumber=EPERM
+
+# Outbound HTTPS plus the loopback-only OTLP listener. No remote inbound listener.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SocketBindDeny=any
+SocketBindAllow=tcp:4318
+IPAddressDeny=link-local multicast
+
+[Install]
+WantedBy=multi-user.target

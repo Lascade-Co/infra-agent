@@ -1,0 +1,518 @@
+package hostevents
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"infra-agent/internal/config"
+	"infra-agent/internal/inputs"
+)
+
+func publicConfig(t *testing.T) *config.RuntimeConfig {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	b, err := os.ReadFile("../../testdata/config/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	clock := func() time.Time { return when }
+	if _, err = config.Load(path, clock); err == nil {
+		t.Fatal("missing credentials not rejected")
+	}
+	cfg, err := config.LoadPublic(path, clock)
+	if err != nil || cfg.NodeToken != "" || len(cfg.Workloads) != 2 {
+		t.Fatalf("helper config: %v", err)
+	}
+	if err = os.WriteFile(path, bytes.ReplaceAll(b, []byte("shop/web"), []byte("other/worker")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = config.LoadPublic(path, clock); err == nil {
+		t.Fatal("ignored hash")
+	}
+	return cfg
+}
+func TestPrivateChannelAndWire(t *testing.T) {
+	cfg := publicConfig(t)
+	e := HostEvent{Signal: "container_restart", Active: true, Workload: "shop/web", TaskID: "task1", At: when.UnixMilli(), Gap: true, Deaths: 1}
+	var buf bytes.Buffer
+	if err := writeFrame(&buf, cfg, Frame{At: e.At, Event: &e, Gap: true}); err != nil {
+		t.Fatal(err)
+	}
+	var got []Frame
+	consume := func(f Frame) { got = append(got, f) }
+	data := buf.String()
+	if err := readFrames(&buf, cfg, consume); err != io.EOF || len(got) != 1 || got[0].Event.At != when.UnixMilli() || !got[0].Gap {
+		t.Fatalf("handoff %v %+v", err, got)
+	}
+	a, err := Observation(cfg, *got[0].Event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := Observation(cfg, e)
+	if !bytes.Equal(a, b) {
+		t.Fatal("retry id unstable")
+	}
+	var wire map[string]any
+	if json.Unmarshal(a, &wire) != nil || len(wire) != 7 || wire["v"] != float64(1) || wire["kind"] != "host" || wire["at"] != float64(when.UnixMilli()) || wire["node"] != cfg.Node || wire["service"] != cfg.Service || len(wire["payload"].(map[string]any)) != 4 {
+		t.Fatalf("invalid observation: %s", a)
+	}
+	for _, bad := range []string{strings.Replace(data, `"active":true,`, "", 1), strings.Replace(data, `"active":true`, `"active":null`, 1), strings.Replace(data, "shop/web", "other/web", 1), strings.Replace(data, "container_restart", "request_stalled", 1), strings.Replace(data, "task1", "private/value", 1), strings.Replace(data, cfg.ConfigHash, strings.Repeat("0", 64), 1), strings.Replace(data, "{", `{"credentials":"SECRET",`, 1), strings.Repeat("x", 65537)} {
+		if readFrames(strings.NewReader(bad), cfg, consume) == io.EOF || len(got) != 1 {
+			t.Fatal("unsafe local frame accepted")
+		}
+	}
+}
+
+type fakeFiles struct {
+	usage   inputs.Usage
+	missing bool
+}
+
+func (fs *fakeFiles) Discover() ([]string, error) { return []string{cid}, nil }
+func (fs *fakeFiles) Usage(id string) (inputs.Usage, error) {
+	if id != cid || fs.missing {
+		return inputs.Usage{}, os.ErrNotExist
+	}
+	return fs.usage, nil
+}
+func (fs *fakeFiles) Poll(*inputs.Tail, string, inputs.Task, *inputs.Mount, time.Time) ([]inputs.Log, bool) {
+	return nil, false
+}
+
+func offlineObserver(t *testing.T, out *bytes.Buffer) *observer {
+	t.Helper()
+	return &observer{cfg: publicConfig(t), files: &fakeFiles{missing: true}, out: out, state: &cursor{}, path: filepath.Join(t.TempDir(), "cursor"), api: engine(transport(func(*http.Request) (*http.Response, error) { return nil, os.ErrNotExist })), journal: func(context.Context, time.Time) ([]inputs.Fact, error) { return nil, nil }}
+}
+func frames(t *testing.T, o *observer, out *bytes.Buffer) []Frame {
+	t.Helper()
+	var results []Frame
+	if err := readFrames(out, o.cfg, func(f Frame) { results = append(results, f) }); err != io.EOF {
+		t.Fatalf("invalid private frame: %v", err)
+	}
+	return results
+}
+func TestRetryUnconfirmedSuccessor(t *testing.T) {
+	var out bytes.Buffer
+	o := offlineObserver(t, &out)
+	for _, row := range []string{raw("die", "lost", when.Add(-time.Second)), raw("start", "replacement", when)} {
+		e, ok, err := NormalizeDockerEvent([]byte(row), approved)
+		if err != nil || !ok || !o.state.accept(e) {
+			t.Fatal("fixture")
+		}
+		if err := o.enrich(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.state.apply(*e, o.emit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := frames(t, o, &out); len(got) != 1 || got[0].Event == nil || !got[0].Event.Active {
+		t.Fatal("unconfirmed recovery")
+	}
+	if err := o.state.save(o.path); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadCursor(o.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.state = &saved
+	status := "starting"
+	o.api = engine(transport(func(*http.Request) (*http.Response, error) {
+		doc := `{"Id":"` + cid + `","State":{"Running":true,"Health":{"Status":"` + status + `"}},"Config":{"Labels":{"com.docker.stack.namespace":"shop","com.docker.swarm.service.name":"shop_web","com.docker.swarm.task.id":"replacement","com.docker.swarm.task.name":"shop_web.1.replacement"}}}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(doc))}, nil
+	}))
+	var clears []HostEvent
+	for i := 1; i <= 3; i++ {
+		at := when.Add(time.Duration(i) * time.Minute)
+		o.cfg.Now = func() time.Time { return at }
+		if err := o.sample(t.Context(), at, true); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range frames(t, o, &out) {
+			if f.Event != nil {
+				clears = append(clears, *f.Event)
+			}
+		}
+		if i == 1 && len(clears) != 0 {
+			t.Fatal("cleared on health starting")
+		}
+		status = "healthy"
+	}
+	if len(clears) != 1 || clears[0].TaskID != "lost" || clears[0].Active || clears[0].At != when.Add(2*time.Minute).UnixMilli() {
+		t.Fatalf("expected one confirmed clear for lost task; got %+v", clears)
+	}
+	saved, err = loadCursor(o.path)
+	if err != nil || !saved.Losses[0].Recovered {
+		t.Fatal("clear not checkpointed")
+	}
+}
+
+func TestDiagnosticsWithoutRestartAlerts(t *testing.T) {
+	var out bytes.Buffer
+	o := offlineObserver(t, &out)
+	for _, key := range []string{"container_restart", "restart_loop"} {
+		delete(o.cfg.Settings.Checks, key)
+	}
+	e, _, _ := NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+	if err := o.state.apply(*e, o.emit); err != nil {
+		t.Fatal(err)
+	}
+	got := frames(t, o, &out)
+	if len(got) != 1 || got[0].Event == nil || !got[0].Event.Active {
+		t.Fatal("local-only loss discarded")
+	}
+	if body, err := Observation(o.cfg, *got[0].Event); err != nil || len(body) != 0 {
+		t.Fatal("disabled check sent or counted as drop")
+	}
+}
+func TestServiceScopedLoopUsesResolvedThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		count, window int
+		second, third bool
+	}{{"pilot", 3, 60, false, true}, {"custom", 2, 5, true, true}, {"short", 2, 1, false, false}, {"higher", 4, 60, false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			o := offlineObserver(t, &out)
+			o.cfg.Settings.Checks["restart_loop"] = config.Check{Enabled: true, Restarts: tc.count, WindowMinutes: tc.window}
+			rows := raw("die", "a", when.Add(-4*time.Minute)) + raw("die", "b", when.Add(-2*time.Minute)) + strings.ReplaceAll(raw("die", "c", when), "shop_web", "shop_tasks")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			src := EventSource{Selector: o.cfg.Workloads, CursorPath: o.path, Now: o.cfg.Now, obs: o, Open: func(context.Context, time.Time) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(rows)), nil
+			}, wait: func(context.Context) { cancel() }}
+			if err := Collect(ctx, src, o.emit); err != nil {
+				t.Fatal(err)
+			}
+			var got []bool
+			for _, f := range frames(t, o, &out) {
+				if f.Event != nil {
+					got = append(got, f.RestartLoop)
+				}
+			}
+			if len(got) != 3 || got[0] || got[1] != tc.second || got[2] != tc.third {
+				t.Fatalf("loop flags %+v", got)
+			}
+		})
+	}
+}
+
+type replicaFiles struct {
+	fakeFiles
+	offsets    map[*inputs.Tail]int
+	generation int
+}
+
+func (fs *replicaFiles) Poll(tail *inputs.Tail, id string, _ inputs.Task, m *inputs.Mount, at time.Time) ([]inputs.Log, bool) {
+	prev, seen := fs.offsets[tail]
+	fs.offsets[tail] = fs.generation
+	if !seen || prev == fs.generation {
+		return nil, false
+	}
+	if m != nil {
+		return []inputs.Log{{Source: "gunicorn_logs", Code: "worker_timeout", At: at.UnixMilli()}}, false
+	}
+	if id == cid && fs.generation == 2 {
+		return []inputs.Log{{Source: "container_logs", Code: "error", At: at.UnixMilli()}}, false
+	}
+	return nil, false
+}
+func TestSharedTailAndFinalDrain(t *testing.T) {
+	var out bytes.Buffer
+	o := offlineObserver(t, &out)
+	fs := &replicaFiles{offsets: map[*inputs.Tail]int{}}
+	o.files = fs
+	mount := inputs.Mount{Type: "volume", Driver: "local", Name: "shop_gunicorn_logs", Source: "/var/lib/docker/volumes/shop_gunicorn_logs/_data", Destination: "/var/log/gunicorn"}
+	for _, id := range []string{cid, strings.Repeat("b", 64)} {
+		o.track(id, &tracked{window: inputs.Window{Task: inputs.Task{Workload: "shop/web", TaskID: id[:1]}}, mount: &mount})
+	}
+	for i := 0; i < 2; i++ {
+		fs.generation = i
+		if err := o.sample(t.Context(), when, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared := 0
+	for _, f := range frames(t, o, &out) {
+		if f.Log != nil && f.Log.Source == "gunicorn_logs" {
+			shared++
+			if f.Stack != "shop" || f.Evidence != nil {
+				t.Error("shared log must identify only its stack")
+			}
+		}
+	}
+	if shared != 1 {
+		t.Errorf("shared line delivered %d times", shared)
+	}
+	fs.generation = 2
+	e, _, _ := NormalizeDockerEvent([]byte(raw("die", "a", when)), approved)
+	if err := o.enrich(t.Context(), e); err != nil {
+		t.Fatal(err)
+	}
+	container, shared := 0, 0
+	for _, f := range frames(t, o, &out) {
+		if f.Log == nil {
+			continue
+		}
+		if f.Log.Source == "container_logs" && f.Evidence != nil && f.Evidence.TaskID == "a" {
+			container++
+		}
+		if f.Log.Source == "gunicorn_logs" {
+			shared++
+		}
+	}
+	if shared != 1 || container != 1 {
+		t.Fatalf("final lines missing: shared=%d container=%d", shared, container)
+	}
+}
+
+type vanishedFiles struct{ fakeFiles }
+
+func (*vanishedFiles) Discover() ([]string, error) { return nil, nil }
+
+func kernelFact(id string, at time.Time) inputs.Fact {
+	return inputs.Fact{Log: inputs.Log{Source: "kernel", Code: "kernel_oom", At: at.UnixMilli()}, Container: id}
+}
+
+func TestDelayedKernelOOMAfterRetirement(t *testing.T) {
+	for _, scenario := range []string{"empty_death", "failed_death", "discovery"} {
+		t.Run(scenario, func(t *testing.T) {
+			var out bytes.Buffer
+			o := offlineObserver(t, &out)
+			o.files = &vanishedFiles{}
+			at := when
+			o.cfg.Now = func() time.Time { return at }
+			task := inputs.Task{Workload: "shop/web", TaskID: "task1", Deployed: when.Add(-20 * time.Second).UnixMilli()}
+			o.track(cid, &tracked{window: inputs.Window{Task: task}})
+			if scenario != "discovery" {
+				o.journal = func(context.Context, time.Time) ([]inputs.Fact, error) {
+					if scenario == "failed_death" {
+						return nil, os.ErrPermission
+					}
+					return nil, nil
+				}
+				e, _, _ := NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+				if err := o.enrich(t.Context(), e); err != nil || e.OOM {
+					t.Fatal("invented an immediate diagnosis")
+				}
+				at = when.Add(10 * time.Second)
+			}
+			victim := kernelFact(cid, when.Add(-time.Second))
+			other := strings.Repeat("b", 64)
+			var logs []Frame
+			for i := 0; i < 4; i++ {
+				o.journal = func(context.Context, time.Time) ([]inputs.Fact, error) {
+					if i == 2 {
+						return nil, nil
+					} // An empty overlap must not discard dedup state.
+					facts := []inputs.Fact{victim, kernelFact(other, when.Add(-time.Second)), kernelFact(cid, when.Add(-30*time.Second))}
+					if at.After(when) {
+						facts = append(facts, kernelFact(cid, when.Add(time.Second)))
+					}
+					return facts, nil
+				}
+				if err := o.sample(t.Context(), at, scenario == "discovery"); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(out.String(), cid) || strings.Contains(out.String(), other) {
+					t.Fatal("leaked private victim identity")
+				}
+				for _, f := range frames(t, o, &out) {
+					if f.Event != nil {
+						t.Fatal("late evidence triggered a second observation")
+					}
+					if f.Log != nil {
+						logs = append(logs, f)
+					}
+				}
+				if len(logs) != 1 || logs[0].At != victim.At || logs[0].Log.Code != "kernel_oom" || logs[0].Evidence == nil || logs[0].Evidence.TaskID != "task1" || logs[0].Evidence.Workload != "shop/web" || !logs[0].Evidence.Gap {
+					t.Fatalf("poll %d: expected one task-scoped pre-death OOM, got %+v", i, logs)
+				}
+				at = at.Add(10 * time.Second)
+			}
+		})
+	}
+}
+
+func TestRetiredVictimBoundAndExpiry(t *testing.T) {
+	var out bytes.Buffer
+	o := offlineObserver(t, &out)
+	at := when
+	o.cfg.Now = func() time.Time { return at }
+	for i := 0; i < 129; i++ {
+		at = when.Add(time.Duration(i) * time.Millisecond)
+		id := fmt.Sprintf("%064x", i)
+		name := fmt.Sprintf("task%d", i)
+		o.track(id, &tracked{window: inputs.Window{Task: inputs.Task{Workload: "shop/web", TaskID: name}}})
+		e, _, _ := NormalizeDockerEvent([]byte(strings.Replace(raw("die", name, at), cid, id, 1)), approved)
+		if err := o.enrich(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o.journal = func(context.Context, time.Time) ([]inputs.Fact, error) {
+		return []inputs.Fact{kernelFact(fmt.Sprintf("%064x", 0), when), kernelFact(fmt.Sprintf("%064x", 128), when)}, nil
+	}
+	if err := o.journalEvidence(t.Context(), at, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := frames(t, o, &out)
+	if len(got) != 1 || got[0].Evidence == nil || got[0].Evidence.TaskID != "task128" {
+		t.Fatalf("wanted only newest victim, got %+v", got)
+	}
+	at = when.Add(61 * time.Second)
+	o.journal = func(context.Context, time.Time) ([]inputs.Fact, error) {
+		return []inputs.Fact{kernelFact(fmt.Sprintf("%064x", 128), when.Add(time.Millisecond))}, nil
+	}
+	if err := o.journalEvidence(t.Context(), at, nil); err != nil || out.Len() != 0 {
+		t.Fatal("expired victim survived journal overlap")
+	}
+}
+
+func TestJournalOnDeathAndUnrelatedVictims(t *testing.T) {
+	var out bytes.Buffer
+	o := offlineObserver(t, &out)
+	o.track(cid, &tracked{window: inputs.Window{Task: inputs.Task{Workload: "shop/web", TaskID: "task1"}}})
+	other := strings.Repeat("b", 64)
+	o.journal = func(context.Context, time.Time) ([]inputs.Fact, error) {
+		var facts []inputs.Fact
+		for i, pair := range [][2]string{{"kernel_oom", cid}, {"host_oom", other}, {"kernel_oom", other}, {"host_oom", ""}} {
+			facts = append(facts, inputs.Fact{Log: inputs.Log{Source: "kernel", Code: pair[0], At: when.UnixMilli() - int64(i)}, Container: pair[1]})
+		}
+		return facts, nil
+	}
+	e, _, _ := NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+	if err := o.enrich(t.Context(), e); err != nil {
+		t.Fatal(err)
+	}
+	if !e.OOM {
+		t.Fatal("selected kernel victim not correlated")
+	}
+	if err := o.sample(t.Context(), when, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), other) {
+		t.Fatal("leaked unrelated identity")
+	}
+	scoped, host := 0, 0
+	for _, f := range frames(t, o, &out) {
+		if f.Log == nil {
+			continue
+		}
+		if f.Log.Code == "host_oom" && f.Evidence == nil {
+			host++
+		} else if f.Log.Code == "kernel_oom" && f.Evidence != nil && f.Evidence.TaskID == "task1" {
+			scoped++
+		} else {
+			t.Fatalf("wrong OOM attribution: %+v", f)
+		}
+	}
+	if scoped != 1 || host != 2 {
+		t.Fatalf("lost or duplicated OOM evidence: scoped=%d host=%d", scoped, host)
+	}
+}
+
+func TestRealPressureFramesAndGaps(t *testing.T) {
+	cfg := publicConfig(t)
+	at := when
+	cfg.Now = func() time.Time { return at }
+	fs := &fakeFiles{usage: inputs.Usage{Current: 90, Limit: 100}}
+	var out bytes.Buffer
+	obs := observer{cfg: cfg, files: fs, out: &out, journal: func(context.Context, time.Time) ([]inputs.Fact, error) { return nil, nil }, state: &cursor{}, path: filepath.Join(t.TempDir(), "cursor")}
+	obs.track(cid, &tracked{window: inputs.Window{Task: inputs.Task{TaskID: "task1", Workload: "shop/web"}}})
+	var events []HostEvent
+	step := func() {
+		t.Helper()
+		if err := obs.sample(t.Context(), at, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := readFrames(&out, cfg, func(f Frame) {
+			if f.Event != nil {
+				events = append(events, *f.Event)
+			}
+		}); err != io.EOF {
+			t.Fatal(err)
+		}
+		at = at.Add(10 * time.Second)
+	}
+	for range 31 {
+		step()
+	}
+	if len(events) != 1 || events[0].Signal != "memory_high" || !events[0].Active || events[0].TaskID != "task1" {
+		t.Fatalf("pressure frames: %+v", events)
+	}
+	fs.missing = true
+	step()
+	if len(events) != 1 {
+		t.Fatal("data gap reported recovery")
+	}
+	// A fresh low reading must also clear persisted pressure after a restart.
+	saved, err := loadCursor(obs.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs.state = &saved
+	obs.tasks[cid].window = inputs.Window{Task: inputs.Task{TaskID: "task1", Workload: "shop/web"}}
+	fs.missing = false
+	fs.usage.Current = 89
+	step()
+	if len(events) != 2 || events[1].Active || events[1].Signal != "memory_high" || events[1].TaskID != "task1" {
+		t.Fatal("missing clear")
+	}
+}
+
+func TestInspectSanitizesAndMissingJournalDegrades(t *testing.T) {
+	cfg := publicConfig(t)
+	doc := `{"Id":"` + cid + `","Image":"sha256:` + cid + `","Created":"2026-06-29T01:00:00Z","Config":{"Env":["SECRET"],"Labels":{"com.docker.stack.namespace":"shop","com.docker.swarm.service.name":"shop_web","com.docker.swarm.task.id":"task1","other":"SECRET"}},"State":{"OOMKilled":true,"Running":false},"Mounts":[]}`
+	api := engine(transport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(doc))}, nil
+	}))
+	var out bytes.Buffer
+	obs := observer{cfg: cfg, api: api, out: &out, journal: func(context.Context, time.Time) ([]inputs.Fact, error) { return nil, os.ErrPermission }}
+	e, ok, err := NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+	if err != nil || !ok {
+		t.Fatal("unselected")
+	}
+	if err := obs.enrich(t.Context(), e); err != nil {
+		t.Fatal(err)
+	}
+	if !e.OOM || e.Release != "sha256:"+cid || !e.Gap {
+		t.Fatalf("missing typed inspect evidence: %+v", e)
+	}
+	if err := obs.emit(*e); err != nil || strings.Contains(out.String(), "SECRET") {
+		t.Fatal("raw inspect reached channel")
+	}
+	doc = strings.Replace(doc, "shop_web", "shop_wrong", 1)
+	e, _, _ = NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+	if err := obs.enrich(t.Context(), e); err != nil {
+		t.Fatal(err)
+	}
+	if e.OOM || e.Release != "" {
+		t.Fatal("metadata from unrelated task")
+	}
+	var state cursor
+	out.Reset()
+	if err := state.apply(*e, obs.emit); err != nil || out.Len() != 0 {
+		t.Fatal("conflicting labels must fail closed, not report a crash")
+	}
+	if err := obs.sample(t.Context(), when, false); err != nil && !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"degraded":true`) {
+		t.Fatal("journal failure not exposed")
+	}
+}

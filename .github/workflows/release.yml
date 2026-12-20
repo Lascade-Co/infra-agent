@@ -1,0 +1,288 @@
+# Publishes one reviewed, attested release when a stable vX.Y.Z tag is pushed.
+# It never deploys: the private infrastructure repository pins a version and its
+# digests through review. See docs/release.md for the repository settings it needs.
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: "seal-bash-e {0}"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GOTOOLCHAIN: local
+      GH_PROMPT_DISABLED: "1"
+      GH_NO_UPDATE_NOTIFIER: "1"
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@5bc5286391d635d3b8fa0a9c0a1a23fc61a07e5e # seal-v1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the tag and refuse an existing release
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "release refused: $1" >&2; exit 1; }
+          tag="$GITHUB_REF_NAME"
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF" == "refs/tags/$tag" ]] || fail "not a tag push"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "tag is not a stable vX.Y.Z"
+          (( ${#tag} <= 33 )) || fail "version is longer than 32 characters"
+          [[ "$GITHUB_REPOSITORY" == Lascade-Co/infra-agent ]] || fail "unexpected repository"
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]] || fail "release builds need a GitHub-hosted runner"
+          # A deleted and re-created tag still looks created here. Only the tag ruleset in docs/release.md
+          # blocks that; the infrastructure verifier still pins the commit the tag points to.
+          jq -e '.created == true and .deleted == false and .forced == false' "$GITHUB_EVENT_PATH" >/dev/null ||
+            fail "only a push that creates the tag is released, never a forced update or a deletion"
+          # The verifier pins the signer to this file at this tag and both digests to the tagged commit.
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$tag" ]] ||
+            fail "unexpected workflow ref"
+          commit=$(git rev-parse --verify "HEAD^{commit}")
+          [[ "$(git cat-file -t "$GITHUB_SHA")" == commit && "$GITHUB_SHA" == "$commit" ]] ||
+            fail "the run commit is not the checked-out commit"
+          [[ "$GITHUB_WORKFLOW_SHA" == "$commit" ]] || fail "the workflow file is not from the tagged commit"
+          [[ "$(git rev-parse --verify "refs/tags/$tag^{commit}")" == "$commit" ]] || fail "the tag does not point to the run commit"
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "unexpected default branch name"
+          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH" ||
+            fail "the tagged commit is not in the default branch history"
+          # Drafts count too: a failed run must be inspected, never silently replaced.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .id')
+          [[ -z "$existing" ]] || fail "a release for $tag already exists"
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build Linux binaries
+        run: |
+          set -euo pipefail
+          go mod verify
+          VERSION="${GITHUB_REF_NAME#v}" make build-linux
+
+      - name: Check binaries and write the manifest
+        env:
+          # Kept here so the reviewed workflow alone decides the manifest format.
+          # release/workflow_test.go runs this exact program.
+          MANIFEST_PROGRAM: |
+            // Prints the reviewed release manifest for the two staged Linux binaries.
+            package main
+
+            import (
+                "fmt"
+                "os"
+
+                "go.yaml.in/yaml/v3"
+
+                "infra-agent/release"
+            )
+
+            func main() {
+                if len(os.Args) != 4 {
+                    fmt.Fprintln(os.Stderr, "usage: release-manifest VERSION LINUX_AMD64 LINUX_ARM64")
+                    os.Exit(2)
+                }
+                manifest, err := release.Manifest(os.Args[1], map[string]string{
+                    "linux-amd64": os.Args[2],
+                    "linux-arm64": os.Args[3],
+                })
+                if err != nil {
+                    fmt.Fprintln(os.Stderr, err)
+                    os.Exit(1)
+                }
+                encoder := yaml.NewEncoder(os.Stdout)
+                encoder.SetIndent(2)
+                if err := encoder.Encode(manifest); err != nil {
+                    fmt.Fprintln(os.Stderr, err)
+                    os.Exit(1)
+                }
+                if err := encoder.Close(); err != nil {
+                    fmt.Fprintln(os.Stderr, err)
+                    os.Exit(1)
+                }
+            }
+        run: |
+          set -euo pipefail
+          fail() { echo "release refused: $1" >&2; exit 1; }
+          version="${GITHUB_REF_NAME#v}"
+          stage="$RUNNER_TEMP/release-assets"
+          mkdir -- "$stage"
+          for arch in amd64 arm64; do
+            name="infra-agent-linux-$arch"
+            info=$(go version -m "build/$name" | tr '\t' ' ')
+            for want in "path infra-agent/cmd/infra-agent" "build CGO_ENABLED=0" "build GOOS=linux" \
+              "build GOARCH=$arch" "build -trimpath=true"; do
+              grep -qxF -- " $want" <<<"$info" || fail "$name was not built as '$want'"
+            done
+            cp -- "build/$name" "$stage/$name"
+            # The infrastructure downloader accepts 64 bytes to 128 MiB. Refuse now rather than burn a version.
+            size=$(stat -c %s -- "$stage/$name")
+            (( size >= 64 && size <= 134217728 )) || fail "$name is $size bytes, outside the downloader limit"
+          done
+          # Both binaries come from one make invocation; the amd64 one runs here with no environment.
+          reported=$(timeout 10 env -i -- "$stage/infra-agent-linux-amd64" version)
+          [[ "$reported" == "$version" ]] || fail "the binary reports $reported, not $version"
+
+          program="$RUNNER_TEMP/release-manifest"
+          mkdir -- "$program"
+          printf '%s' "$MANIFEST_PROGRAM" >"$program/main.go"
+          set -o noclobber
+          go run -mod=readonly "$program/main.go" "$version" \
+            "$stage/infra-agent-linux-amd64" "$stage/infra-agent-linux-arm64" >"$stage/infra-agent-release.yaml"
+          # Cross-check release.Manifest against independent hashes and the exact infra file format.
+          amd64=$(sha256sum -- "$stage/infra-agent-linux-amd64" | cut -d' ' -f1)
+          arm64=$(sha256sum -- "$stage/infra-agent-linux-arm64" | cut -d' ' -f1)
+          printf 'version: %s\nsha256:\n  linux-amd64: %s\n  linux-arm64: %s\n' "$version" "$amd64" "$arm64" >"$program/expected.yaml"
+          cmp -s -- "$program/expected.yaml" "$stage/infra-agent-release.yaml" || fail "manifest does not match the binaries"
+          cat -- "$stage/infra-agent-release.yaml"
+
+      - name: Attest linux-amd64
+        id: attest-amd64
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/infra-agent-linux-amd64
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Attest linux-arm64
+        id: attest-arm64
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/infra-agent-linux-arm64
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Stage and verify the attestation bundles
+        env:
+          AMD64_BUNDLE: ${{ steps.attest-amd64.outputs.bundle-path }}
+          ARM64_BUNDLE: ${{ steps.attest-arm64.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          fail() { echo "release refused: $1" >&2; exit 1; }
+          tag="$GITHUB_REF_NAME"
+          stage="$RUNNER_TEMP/release-assets"
+          commit=$(git rev-parse --verify "HEAD^{commit}")
+          for arch in amd64 arm64; do
+            name="infra-agent-linux-$arch"
+            if [[ "$arch" == amd64 ]]; then src="$AMD64_BUNDLE"; else src="$ARM64_BUNDLE"; fi
+            bundle="$stage/$name.sigstore.json"
+            [[ -f "$src" && ! -L "$src" && ! -e "$bundle" ]] || fail "missing $name attestation bundle"
+            size=$(stat -c %s -- "$src")
+            (( size > 0 && size <= 4194304 )) || fail "$name bundle size is out of bounds"
+            cp -- "$src" "$bundle"
+            digest=$(sha256sum -- "$stage/$name" | cut -d' ' -f1)
+            # One bundle, one subject: this binary under its asset name, SLSA provenance.
+            jq -s -e --arg name "$name" --arg digest "$digest" '
+              length == 1 and (.[0] |
+                (.mediaType | startswith("application/vnd.dev.sigstore.bundle")) and
+                .dsseEnvelope.payloadType == "application/vnd.in-toto+json" and
+                (.dsseEnvelope.payload | @base64d | fromjson |
+                  .predicateType == "https://slsa.dev/provenance/v1" and
+                  (.subject | length) == 1 and
+                  .subject[0].name == $name and
+                  .subject[0].digest.sha256 == $digest))' "$bundle" >/dev/null ||
+              fail "$name bundle does not describe exactly this binary"
+            # The infrastructure verifier's flags and environment: no token, nothing else inherited.
+            env -i PATH="$PATH" HOME="$HOME" GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+              gh attestation verify "$stage/$name" --bundle "$bundle" --repo "$GITHUB_REPOSITORY" \
+              --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$tag" \
+              --source-ref "refs/tags/$tag" --source-digest "$commit" --signer-digest "$commit" \
+              --predicate-type https://slsa.dev/provenance/v1 \
+              --cert-oidc-issuer https://token.actions.githubusercontent.com \
+              --deny-self-hosted-runners --digest-alg sha256
+          done
+
+      - name: Create the draft, verify its assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "release refused: $1" >&2; exit 1; }
+          tag="$GITHUB_REF_NAME"
+          stage="$RUNNER_TEMP/release-assets"
+          assets=(infra-agent-linux-amd64 infra-agent-linux-amd64.sigstore.json infra-agent-linux-arm64 infra-agent-linux-arm64.sigstore.json infra-agent-release.yaml)
+          staged=$(find "$stage" -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort)
+          [[ "$staged" == "$(printf '%s\n' "${assets[@]}")" ]] || fail "unexpected staged files"
+          for name in "${assets[@]}"; do
+            [[ -f "$stage/$name" && ! -L "$stage/$name" ]] || fail "$name is not a regular file"
+          done
+
+          release_ids() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .id'
+          }
+          # Every asset exactly once, fully uploaded, with GitHub's digest equal to the staged bytes.
+          assets_match() {
+            local json=$1 name digest size
+            jq -e --argjson count "${#assets[@]}" '.assets | length == $count' "$json" >/dev/null || return 1
+            for name in "${assets[@]}"; do
+              digest="sha256:$(sha256sum -- "$stage/$name" | cut -d' ' -f1)"
+              size=$(stat -c %s -- "$stage/$name")
+              jq -e --arg name "$name" --arg digest "$digest" --argjson size "$size" '
+                [.assets[] | select(.name == $name)] |
+                  length == 1 and .[0].state == "uploaded" and .[0].size == $size and .[0].digest == $digest' \
+                "$json" >/dev/null || return 1
+            done
+          }
+
+          existing=$(release_ids)
+          [[ -z "$existing" ]] || fail "a release for $tag already exists"
+          # Assets go up while the release is a draft and are never replaced.
+          (cd "$stage" && gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --latest=false --title "infra-agent $tag" \
+            --notes "Attested infra-agent $tag. Deploy only through a reviewed pin; see docs/release.md.")
+
+          id=$(release_ids)
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || fail "expected exactly one release for $tag"
+          draft="$RUNNER_TEMP/release-draft.json"
+          for attempt in 1 2 3 4 5 6; do
+            if gh api "repos/$GITHUB_REPOSITORY/releases/$id" >"$draft" &&
+              jq -e --arg tag "$tag" '.draft == true and .prerelease == false and .tag_name == $tag' "$draft" >/dev/null &&
+              assets_match "$draft"; then
+              break
+            fi
+            (( attempt < 6 )) || fail "draft assets do not match the staged files; the draft was left unpublished"
+            sleep 10
+          done
+
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f make_latest=false >/dev/null
+          published="$RUNNER_TEMP/release-published.json"
+          for attempt in 1 2 3 4 5 6; do
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" >"$published" &&
+              jq -e --arg tag "$tag" --argjson id "$id" '
+                .id == $id and .tag_name == $tag and .draft == false and .prerelease == false and .immutable == true' \
+                "$published" >/dev/null && assets_match "$published"; then
+              echo "published immutable release $tag"
+              exit 0
+            fi
+            sleep 10
+          done
+          fail "published $tag is not an immutable release with the staged assets; do not pin it"
+
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@5bc5286391d635d3b8fa0a9c0a1a23fc61a07e5e # seal-v1

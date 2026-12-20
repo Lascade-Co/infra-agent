@@ -1,0 +1,27 @@
+v: 1
+node: shop.example.com
+service: shop.example.com
+mode: shadow
+version: 1.2.3
+credentialGeneration: 0
+configHash: 621fb2bd443c2a6da77eeb2b1e888ae2e191b3f7c09ce19adc56114ad16b41ae
+workloads: [shop/web, shop/tasks]
+settings:
+  checks:
+    http_unavailable: {enabled: true, severity: critical, duration_minutes: 2}
+    http_5xx: {enabled: true, severity: major, window_minutes: 15, min_ratio: 0.05, min_errors: 3}
+    brand_unreachable: {enabled: true, severity: major}
+    http_4xx_spike: {enabled: true, severity: minor}
+    container_restart: {enabled: true, severity: minor}
+    restart_loop: {enabled: true, severity: major, restarts: 3, window_minutes: 60}
+    memory_high: {enabled: true, severity: minor}
+    agent_silent: {enabled: true, severity: major, minutes: 5}
+    flapping: {enabled: true, severity: critical, failures: 3, window_minutes: 30}
+  incident: {recovery_minutes: 30}
+  diagnostics:
+    host_metrics: true
+    docker_events: true
+    container_logs: true
+    gunicorn_logs: true
+    traces: {enabled: true, slow_request_seconds: 5}
+    local_recording: {enabled: true, max_mb: 500}

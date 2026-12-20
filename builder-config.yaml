@@ -1,0 +1,22 @@
+# Only the factories are used. The generated stock CLI is never shipped.
+dist:
+  module: infra-agent/build/ocb
+  name: infra-agent
+  description: Constrained node collector
+  version: 0.0.0
+  output_path: ./build/ocb
+# Docker, fixed journal queries and file readers run only in the isolated
+# docker-events mode. Do not register them as Collector receivers here.
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.153.0
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/hostmetricsreceiver v0.153.0
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/memorylimiterprocessor v0.153.0
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.153.0
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.153.0
+providers:
+  - gomod: go.opentelemetry.io/collector/confmap/provider/yamlprovider v1.59.0
+telemetry:
+  gomod: go.opentelemetry.io/collector/service v0.153.0
+  import: go.opentelemetry.io/collector/service/telemetry/otelconftelemetry

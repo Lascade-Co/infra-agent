@@ -1,0 +1,69 @@
+# Install only for opted-in workloads. The main unit never needs Docker access.
+[Unit]
+Description=infra-agent private Docker lifecycle and host evidence reader
+After=local-fs.target systemd-journald.service
+Before=infra-agent.service
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=root
+Group=infra-agent
+ExecStart=/opt/infra-agent/current/infra-agent docker-events
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=15s
+RuntimeDirectory=infra-agent-docker-events
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=no
+StateDirectory=infra-agent-docker-events
+StateDirectoryMode=0700
+UMask=0077
+MemoryMax=64M
+MemoryHigh=48M
+MemorySwapMax=0
+Environment=GOMEMLIMIT=32MiB GOMAXPROCS=2 GODEBUG=madvdontneed=1
+TasksMax=32
+CPUQuota=25%
+LimitNOFILE=128
+LimitCORE=0
+
+# AF_UNIX only; no telemetry listener, sender, deployment credentials or
+# application access. Docker socket access remains root-equivalent.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SocketBindDeny=any
+NoNewPrivileges=yes
+# Read the verified Gunicorn error.log even when owned by the container user.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/etc/infra-agent/credentials.env -/run/infra-agent -/var/lib/infra-agent -/run/containerd -/var/lib/docker/overlay2 -/var/lib/docker/swarm -/etc/ssh -/etc/shadow
+ReadOnlyPaths=-/var/lib/docker -/sys/fs/cgroup -/etc/infra-agent
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module @raw-io @debug @cpu-emulation @obsolete @clock
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

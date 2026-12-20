@@ -1,0 +1,627 @@
+{
+  "description": "Synthetic version 1 data, never production data. Each hashCases digest is the SHA-256 of the UTF-8 bytes of the input as compact JSON with object keys sorted at every depth and arrays kept in order. The input is the resolved node configuration: v, node, service, mode, optional version, workloads, credentialGeneration and complete settings, with no secrets. Digests were derived independently of the TypeScript code. An accepted event with agent:true may be sent by a node; edge and tick are internal.",
+  "settings": {
+    "checks": {
+      "http_unavailable": {"enabled": true, "severity": "critical", "duration_minutes": 2},
+      "http_5xx": {"enabled": true, "severity": "major", "window_minutes": 15, "min_ratio": 0.05, "min_errors": 3},
+      "brand_unreachable": {"enabled": true, "severity": "major"},
+      "http_4xx_spike": {"enabled": true, "severity": "minor"},
+      "container_restart": {"enabled": true, "severity": "minor"},
+      "restart_loop": {"enabled": true, "severity": "major", "restarts": 3, "window_minutes": 60},
+      "memory_high": {"enabled": true, "severity": "minor"},
+      "agent_silent": {"enabled": true, "severity": "major", "minutes": 5},
+      "flapping": {"enabled": true, "severity": "critical", "failures": 3, "window_minutes": 30}
+    },
+    "incident": {"recovery_minutes": 30},
+    "diagnostics": {
+      "host_metrics": true,
+      "docker_events": true,
+      "container_logs": true,
+      "gunicorn_logs": true,
+      "traces": {"enabled": true, "slow_request_seconds": 5},
+      "local_recording": {"enabled": true, "max_mb": 500}
+    }
+  },
+  "rejectedSettings": [
+    {"checks": {"http_5xx": {"min_ratio": 0.05}}, "diagnostics": {}, "incident": {"recovery_minutes": 30}},
+    {"checks": {}, "diagnostics": {"traces": {"enabled": true}}, "incident": {"recovery_minutes": 30}},
+    {"checks": {}, "diagnostics": {}, "incident": {"recovery_minutes": 0}}
+  ],
+  "hashCases": [
+    {
+      "input": {
+        "credentialGeneration": 0,
+        "service": "shop.example.com",
+        "mode": "shadow",
+        "version": "1.2.3",
+        "workloads": ["shop/web", "shop/tasks"],
+        "settings": {
+          "checks": {
+            "http_unavailable": {"enabled": true, "severity": "critical", "duration_minutes": 2},
+            "http_5xx": {"enabled": true, "severity": "major", "window_minutes": 15, "min_ratio": 0.05, "min_errors": 3},
+            "brand_unreachable": {"enabled": true, "severity": "major"},
+            "http_4xx_spike": {"enabled": true, "severity": "minor"},
+            "container_restart": {"enabled": true, "severity": "minor"},
+            "restart_loop": {"enabled": true, "severity": "major", "restarts": 3, "window_minutes": 60},
+            "memory_high": {"enabled": true, "severity": "minor"},
+            "agent_silent": {"enabled": true, "severity": "major", "minutes": 5},
+            "flapping": {"enabled": true, "severity": "critical", "failures": 3, "window_minutes": 30}
+          },
+          "incident": {"recovery_minutes": 30},
+          "diagnostics": {
+            "host_metrics": true,
+            "docker_events": true,
+            "container_logs": true,
+            "gunicorn_logs": true,
+            "traces": {"enabled": true, "slow_request_seconds": 5},
+            "local_recording": {"enabled": true, "max_mb": 500}
+          }
+        },
+        "v": 1,
+        "node": "shop.example.com"
+      },
+      "configHash": "621fb2bd443c2a6da77eeb2b1e888ae2e191b3f7c09ce19adc56114ad16b41ae"
+    },
+    {
+      "input": {
+        "credentialGeneration": 1,
+        "service": "shop.example.com",
+        "mode": "shadow",
+        "version": "1.2.3",
+        "workloads": ["shop/web", "shop/tasks"],
+        "settings": {
+          "checks": {
+            "http_unavailable": {"enabled": true, "severity": "critical", "duration_minutes": 2},
+            "http_5xx": {"enabled": true, "severity": "major", "window_minutes": 15, "min_ratio": 0.05, "min_errors": 3},
+            "brand_unreachable": {"enabled": true, "severity": "major"},
+            "http_4xx_spike": {"enabled": true, "severity": "minor"},
+            "container_restart": {"enabled": true, "severity": "minor"},
+            "restart_loop": {"enabled": true, "severity": "major", "restarts": 3, "window_minutes": 60},
+            "memory_high": {"enabled": true, "severity": "minor"},
+            "agent_silent": {"enabled": true, "severity": "major", "minutes": 5},
+            "flapping": {"enabled": true, "severity": "critical", "failures": 3, "window_minutes": 30}
+          },
+          "incident": {"recovery_minutes": 30},
+          "diagnostics": {
+            "host_metrics": true,
+            "docker_events": true,
+            "container_logs": true,
+            "gunicorn_logs": true,
+            "traces": {"enabled": true, "slow_request_seconds": 5},
+            "local_recording": {"enabled": true, "max_mb": 500}
+          }
+        },
+        "v": 1,
+        "node": "shop.example.com"
+      },
+      "configHash": "150eed5857640d1f7f9a77b34cc20a30d752b1481dbf4a5e3a5b0ba402af0c7c"
+    }
+  ],
+  "events": {
+    "accepted": [
+      {
+        "name": "heartbeat",
+        "agent": true,
+        "event": {
+          "v": 1,
+          "id": "synthetic:heartbeat:1",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "heartbeat",
+          "payload": {
+            "version": "1.2.3",
+            "configHash": "621fb2bd443c2a6da77eeb2b1e888ae2e191b3f7c09ce19adc56114ad16b41ae",
+            "bootId": "00000000-0000-4000-8000-000000000001",
+            "features": ["host_metrics", "docker_events"],
+            "telemetryDrops": 0,
+            "recordingBytes": 1048576
+          }
+        }
+      },
+      {
+        "name": "task death with OOM",
+        "agent": true,
+        "event": {
+          "v": 1,
+          "id": "synthetic:host:2",
+          "service": "shop.example.com",
+          "node": "worker.example.com",
+          "at": 1782900001000,
+          "kind": "host",
+          "payload": {
+            "signal": "container_restart",
+            "active": true,
+            "workload": "shop/tasks",
+            "taskId": "synthetictask001",
+            "exitCode": 137,
+            "oom": true,
+            "cpuPct": 161.5,
+            "memoryPct": 99.5,
+            "release": "2026.12.1"
+          }
+        }
+      },
+      {
+        "name": "stalled request",
+        "agent": true,
+        "event": {
+          "v": 1,
+          "id": "synthetic:host:3",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900180000,
+          "kind": "host",
+          "payload": {
+            "signal": "request_stalled",
+            "active": true,
+            "workload": "shop/web",
+            "taskId": "synthetictask002",
+            "traceIds": ["10000000000000000000000000000001", "10000000000000000000000000000002"],
+            "route": "/orders/{order_id}/",
+            "release": "2026.12.1"
+          }
+        }
+      },
+      {
+        "name": "node-wide memory",
+        "agent": true,
+        "event": {
+          "v": 1,
+          "id": "synthetic:host:4",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900002000,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 93.2}
+        }
+      },
+      {
+        "name": "edge minute",
+        "agent": false,
+        "event": {
+          "v": 1,
+          "id": "synthetic:edge:5",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900240000,
+          "kind": "edge",
+          "payload": {
+            "minute": 1782900180000,
+            "quality": "complete",
+            "hosts": [
+              {
+                "name": "shop.example.com",
+                "ok": 30,
+                "app4xx": 2,
+                "blocked": 1,
+                "rateLimited": 0,
+                "aborted": 0,
+                "failed": 4,
+                "topRoutes": [{"route": "/", "failed": 3}, {"route": "/orders/{order_id}/", "failed": 1}]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "idle edge minute",
+        "agent": false,
+        "event": {
+          "v": 1,
+          "id": "synthetic:edge:6",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900300000,
+          "kind": "edge",
+          "payload": {"minute": 1782900240000, "quality": "idle", "hosts": []}
+        }
+      },
+      {
+        "name": "coordinator tick",
+        "agent": false,
+        "event": {
+          "v": 1,
+          "id": "synthetic:tick:7",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782901080000,
+          "kind": "tick",
+          "payload": {"generation": 1, "deadline": 1782901080000}
+        }
+      }
+    ],
+    "rejected": [
+      {
+        "name": "unsupported contract version",
+        "event": {
+          "v": 2,
+          "id": "synthetic:1",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 93.2}
+        }
+      },
+      {
+        "name": "query string in a route",
+        "event": {
+          "v": 1,
+          "id": "synthetic:2",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {
+            "signal": "request_stalled",
+            "active": true,
+            "workload": "shop/web",
+            "taskId": "synthetictask002",
+            "traceIds": ["10000000000000000000000000000001", "10000000000000000000000000000002"],
+            "route": "/orders?token=synthetic",
+            "release": "2026.12.1"
+          }
+        }
+      },
+      {
+        "name": "untemplated numeric path",
+        "event": {
+          "v": 1,
+          "id": "synthetic:3",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {
+            "signal": "request_stalled",
+            "active": true,
+            "workload": "shop/web",
+            "taskId": "synthetictask002",
+            "traceIds": ["10000000000000000000000000000001", "10000000000000000000000000000002"],
+            "route": "/orders/1234/",
+            "release": "2026.12.1"
+          }
+        }
+      },
+      {
+        "name": "unknown signal",
+        "event": {
+          "v": 1,
+          "id": "synthetic:4",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"signal": "disk_full", "active": true, "workload": "host", "memoryPct": 93.2}
+        }
+      },
+      {
+        "name": "extra payload field",
+        "event": {
+          "v": 1,
+          "id": "synthetic:5",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 93.2, "command": "synthetic"}
+        }
+      },
+      {
+        "name": "percentage above 100",
+        "event": {
+          "v": 1,
+          "id": "synthetic:6",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 101}
+        }
+      },
+      {
+        "name": "too many trace ids",
+        "event": {
+          "v": 1,
+          "id": "synthetic:7",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {
+            "signal": "request_stalled",
+            "active": true,
+            "workload": "shop/web",
+            "taskId": "synthetictask002",
+            "traceIds": [
+              "10000000000000000000000000000000",
+              "10000000000000000000000000000001",
+              "10000000000000000000000000000002",
+              "10000000000000000000000000000003",
+              "10000000000000000000000000000004",
+              "10000000000000000000000000000005",
+              "10000000000000000000000000000006",
+              "10000000000000000000000000000007",
+              "10000000000000000000000000000008",
+              "10000000000000000000000000000009",
+              "10000000000000000000000000000010",
+              "10000000000000000000000000000011",
+              "10000000000000000000000000000012",
+              "10000000000000000000000000000013",
+              "10000000000000000000000000000014",
+              "10000000000000000000000000000015",
+              "10000000000000000000000000000016",
+              "10000000000000000000000000000017",
+              "10000000000000000000000000000018",
+              "10000000000000000000000000000019",
+              "10000000000000000000000000000020"
+            ],
+            "route": "/orders/{order_id}/",
+            "release": "2026.12.1"
+          }
+        }
+      },
+      {
+        "name": "malformed trace id",
+        "event": {
+          "v": 1,
+          "id": "synthetic:8",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {
+            "signal": "request_stalled",
+            "active": true,
+            "workload": "shop/web",
+            "taskId": "synthetictask002",
+            "traceIds": ["not-a-trace-id"],
+            "route": "/orders/{order_id}/",
+            "release": "2026.12.1"
+          }
+        }
+      },
+      {
+        "name": "uppercase digest",
+        "event": {
+          "v": 1,
+          "id": "synthetic:9",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "heartbeat",
+          "payload": {
+            "version": "1.2.3",
+            "configHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "bootId": "00000000-0000-4000-8000-000000000001",
+            "features": ["host_metrics", "docker_events"],
+            "telemetryDrops": 0,
+            "recordingBytes": 1048576
+          }
+        }
+      },
+      {
+        "name": "latest as a version",
+        "event": {
+          "v": 1,
+          "id": "synthetic:10",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "heartbeat",
+          "payload": {
+            "version": "latest",
+            "configHash": "d21bf1f77582ea8f3b0db32e15dd306d6329fd8d10c48c1d71e81e7c77885b6a",
+            "bootId": "00000000-0000-4000-8000-000000000001",
+            "features": ["host_metrics", "docker_events"],
+            "telemetryDrops": 0,
+            "recordingBytes": 1048576
+          }
+        }
+      },
+      {
+        "name": "unknown feature",
+        "event": {
+          "v": 1,
+          "id": "synthetic:11",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "heartbeat",
+          "payload": {
+            "version": "1.2.3",
+            "configHash": "d21bf1f77582ea8f3b0db32e15dd306d6329fd8d10c48c1d71e81e7c77885b6a",
+            "bootId": "00000000-0000-4000-8000-000000000001",
+            "features": ["shell"],
+            "telemetryDrops": 0,
+            "recordingBytes": 1048576
+          }
+        }
+      },
+      {
+        "name": "negative counter",
+        "event": {
+          "v": 1,
+          "id": "synthetic:12",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "heartbeat",
+          "payload": {
+            "version": "1.2.3",
+            "configHash": "d21bf1f77582ea8f3b0db32e15dd306d6329fd8d10c48c1d71e81e7c77885b6a",
+            "bootId": "00000000-0000-4000-8000-000000000001",
+            "features": ["host_metrics", "docker_events"],
+            "telemetryDrops": -1,
+            "recordingBytes": 1048576
+          }
+        }
+      },
+      {
+        "name": "fractional timestamp",
+        "event": {
+          "v": 1,
+          "id": "synthetic:14",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000.5,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 93.2}
+        }
+      },
+      {
+        "name": "node is a path",
+        "event": {
+          "v": 1,
+          "id": "synthetic:15",
+          "service": "shop.example.com",
+          "node": "../etc",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 93.2}
+        }
+      },
+      {
+        "name": "missing id",
+        "event": {
+          "v": 1,
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"signal": "memory_high", "active": true, "workload": "host", "memoryPct": 93.2}
+        }
+      },
+      {
+        "name": "null payload",
+        "event": {
+          "v": 1,
+          "id": "synthetic:17",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": null
+        }
+      },
+      {
+        "name": "payload of another kind",
+        "event": {
+          "v": 1,
+          "id": "synthetic:18",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "host",
+          "payload": {"generation": 1, "deadline": 1782901080000}
+        }
+      },
+      {
+        "name": "unknown kind",
+        "event": {
+          "v": 1,
+          "id": "synthetic:19",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "command",
+          "payload": {}
+        }
+      },
+      {
+        "name": "negative generation",
+        "event": {
+          "v": 1,
+          "id": "synthetic:20",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "tick",
+          "payload": {"generation": -1, "deadline": 1782901080000}
+        }
+      },
+      {
+        "name": "edge minute not aligned",
+        "event": {
+          "v": 1,
+          "id": "synthetic:21",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "edge",
+          "payload": {
+            "minute": 1782900180001,
+            "quality": "complete",
+            "hosts": [
+              {
+                "name": "shop.example.com",
+                "ok": 30,
+                "app4xx": 2,
+                "blocked": 1,
+                "rateLimited": 0,
+                "aborted": 0,
+                "failed": 4,
+                "topRoutes": [{"route": "/", "failed": 3}, {"route": "/orders/{order_id}/", "failed": 1}]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "edge fractional count",
+        "event": {
+          "v": 1,
+          "id": "synthetic:22",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "edge",
+          "payload": {
+            "minute": 1782900180000,
+            "quality": "complete",
+            "hosts": [
+              {
+                "name": "shop.example.com",
+                "ok": 1.5,
+                "app4xx": 2,
+                "blocked": 1,
+                "rateLimited": 0,
+                "aborted": 0,
+                "failed": 4,
+                "topRoutes": [{"route": "/", "failed": 3}, {"route": "/orders/{order_id}/", "failed": 1}]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "edge route with a query",
+        "event": {
+          "v": 1,
+          "id": "synthetic:23",
+          "service": "shop.example.com",
+          "node": "shop.example.com",
+          "at": 1782900000000,
+          "kind": "edge",
+          "payload": {
+            "minute": 1782900180000,
+            "quality": "complete",
+            "hosts": [
+              {
+                "name": "shop.example.com",
+                "ok": 30,
+                "app4xx": 2,
+                "blocked": 1,
+                "rateLimited": 0,
+                "aborted": 0,
+                "failed": 4,
+                "topRoutes": [{"route": "/a?b=c", "failed": 1}]
+              }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
