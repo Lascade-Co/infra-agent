@@ -83,7 +83,7 @@ passes the verifier, but without the review and tag protections it is meant to h
    pushes and deletion. The workflow only checks that the tagged commit is in that history, so this rule is what
    makes the released code reviewed. It also covers changes to `.github/workflows/release.yml`.
 6. **Actions settings.** Read-only default workflow permissions, and Actions may not approve pull requests.
-   Allow only GitHub-owned actions and `Lascade-Co/actions`. Require full-length commit SHA pins.
+   Allow only GitHub-owned actions. Require full-length commit SHA pins.
 
 ### Checking the settings
 
@@ -125,7 +125,7 @@ done
 gh api "repos/$r/rules/branches/$b" --jq '[.[] | {type, parameters}]'
 
 # 6. Expect allowed_actions "selected" and sha_pinning_required true, then github_owned_allowed true with
-#    only Lascade-Co/actions patterns, then default_workflow_permissions "read" and
+#    no patterns_allowed, then default_workflow_permissions "read" and
 #    can_approve_pull_request_reviews false.
 gh api "repos/$r/actions/permissions"
 gh api "repos/$r/actions/permissions/selected-actions"
