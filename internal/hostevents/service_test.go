@@ -164,6 +164,59 @@ func TestRetryUnconfirmedSuccessor(t *testing.T) {
 	}
 }
 
+// Docker reports every stopped container that has a health check as unhealthy. Only its count of failed checks tells a
+// deploy from a failure when the unhealthy event itself was missed.
+func TestStoppedContainerIsNotUnhealthyByItself(t *testing.T) {
+	kill, forced := raw("kill", "task1", when.Add(-10*time.Second)), strings.Replace(raw("kill", "task1", when.Add(-time.Second)), `"signal":"15"`, `"signal":"9"`, 1)
+	clean := strings.Replace(raw("die", "task1", when), "137", "0", 1)
+	for _, tc := range []struct {
+		name, rows, health, check string
+		losses                    int
+	}{
+		{"clean stop", kill + clean, `{"Status":"unhealthy","FailingStreak":0}`, `{"Retries":3}`, 0},
+		{"stopped by force after the grace period", kill + forced + raw("die", "task1", when), `{"Status":"unhealthy","FailingStreak":0}`, `{"Retries":3}`, 0},
+		{"one failed check is not unhealthy yet", kill + clean, `{"Status":"unhealthy","FailingStreak":2}`, `{"Retries":3}`, 0},
+		{"replaced because its checks failed", kill + raw("die", "task1", when), `{"Status":"unhealthy","FailingStreak":3}`, `{"Retries":3}`, 1},
+		{"fewer retries configured", kill + clean, `{"Status":"unhealthy","FailingStreak":2}`, `{"Retries":2}`, 1},
+		{"default retries", kill + clean, `{"Status":"unhealthy","FailingStreak":3}`, `{}`, 1},
+		{"crash with a passing check", raw("die", "task1", when), `{"Status":"unhealthy","FailingStreak":0}`, `{"Retries":3}`, 1},
+		{"no health check", kill + clean, `null`, `null`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			o := offlineObserver(t, &out)
+			doc := `{"Id":"` + cid + `","State":{"Running":false,"Health":` + tc.health + `},"Config":{"Healthcheck":` + tc.check + `,"Labels":{"com.docker.stack.namespace":"shop","com.docker.swarm.service.name":"shop_web","com.docker.swarm.task.id":"task1","com.docker.swarm.task.name":"shop_web.1.task1"}}}`
+			o.api = engine(transport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(doc))}, nil
+			}))
+			for row := range strings.SplitAfterSeq(tc.rows, "\n") {
+				if row == "" {
+					continue
+				}
+				e, ok, err := NormalizeDockerEvent([]byte(row), approved)
+				if err != nil || !ok || !o.state.accept(e) {
+					t.Fatalf("fixture %q: %v", row, err)
+				}
+				if err := o.enrich(t.Context(), e); err != nil {
+					t.Fatal(err)
+				}
+				if err := o.state.apply(*e, o.emit); err != nil {
+					t.Fatal(err)
+				}
+			}
+			losses := 0
+			for _, f := range frames(t, o, &out) {
+				if f.Event != nil && f.Event.Signal == "container_restart" {
+					losses++
+				}
+			}
+			if losses != tc.losses || len(o.state.Losses) != tc.losses {
+				t.Fatalf("got %d losses, want %d", losses, tc.losses)
+			}
+		})
+	}
+}
+
 func TestDiagnosticsWithoutRestartAlerts(t *testing.T) {
 	var out bytes.Buffer
 	o := offlineObserver(t, &out)

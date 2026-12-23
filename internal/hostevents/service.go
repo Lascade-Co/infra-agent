@@ -333,7 +333,7 @@ func (o *observer) enrich(ctx context.Context, e *HostEvent) error {
 			t = selected
 		}
 		e.OOM = m.State.OOMKilled
-		e.unhealthy = m.State.Health != nil && m.State.Health.Status == "unhealthy"
+		e.unhealthy = m.failedChecks()
 		e.unconfirmed = !m.State.Running || m.State.Health != nil && m.State.Health.Status != "healthy"
 		if m.State.Running && e.action != "die" && o.tasks[e.id] == nil {
 			o.track(e.id, t)

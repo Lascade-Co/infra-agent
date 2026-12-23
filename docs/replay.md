@@ -113,7 +113,8 @@ carry only `service.name` (the installed service) and `host.name` (the installed
   recording is unchanged. A shared trace ID alone never excludes a real request. The receiver
   discards probe hints first when admission is at least a quarter full. A trace is selected when it
   has an OTel error or HTTP 5xx, or lasts at least
-  `traces.slow_request_seconds`. Successful fast traces are never exported. At most 20 selected
+  `traces.slow_request_seconds`. An outgoing call answered 404 does not make a
+  trace failed: for a lookup, "not found" is a normal answer. Successful fast traces are never exported. At most 20 selected
   traces are queued per tick, failures first. The span name is the sender's readable name, or the route
   template when there is none; `http.route` is present only on spans that had one. The attributes listed
   above, `infra.workload`, trace, span and parent IDs and the kind are preserved. A trace above about 48 KiB has its
