@@ -273,7 +273,7 @@ func TestSelectedEvidenceAndUnsampledRED(t *testing.T) {
 			}
 		case "/otlp/v1/logs":
 			ld, err := (&plog.ProtoUnmarshaler{}).UnmarshalLogs(b)
-			if err != nil || !bytes.Contains(b, []byte("worker_timeout")) {
+			if err != nil || !bytes.Contains(b, []byte("worker_timeout")) || !bytes.Contains(b, []byte("[CRITICAL] WORKER TIMEOUT token=…")) {
 				t.Fatal("wrong log")
 			}
 			logs += ld.LogRecordCount()
@@ -307,7 +307,7 @@ func TestSelectedEvidenceAndUnsampledRED(t *testing.T) {
 		_ = p.in.ConsumeTraces(t.Context(), spanBatch())
 	}
 	_ = p.in.ConsumeLogs(t.Context(), lifecycle(now, "1111111111111111", "request.start"))
-	p.host(hostevents.Frame{At: now.UnixMilli(), Stack: "shop", Log: &inputs.Log{Source: "gunicorn_logs", Code: "worker_timeout", At: now.UnixMilli()}})
+	p.host(hostevents.Frame{At: now.UnixMilli(), Stack: "shop", Log: &inputs.Log{Source: "gunicorn_logs", Code: "worker_timeout", At: now.UnixMilli(), Text: inputs.Text{Message: "[CRITICAL] WORKER TIMEOUT token=SECRET"}}})
 	drain(p)
 	now = now.Add(time.Minute)
 	p.tick(now)

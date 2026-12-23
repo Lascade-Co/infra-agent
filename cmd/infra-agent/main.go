@@ -210,7 +210,8 @@ func run(ctx context.Context, cfg *config.RuntimeConfig, at paths, out io.Writer
 }
 
 // hostRecord joins the same post-redaction handoff as local OTLP. No raw
-// messages, engine IDs, file names or daemon attributes are available here.
+// messages, engine IDs or daemon attributes are available here; error text is
+// already masked.
 func hostRecord(f hostevents.Frame) record {
 	attrs := map[string]string{}
 	r := record{Kind: "sample", At: f.At, Route: "unknown", Attrs: attrs}
@@ -241,8 +242,7 @@ func hostRecord(f hostevents.Frame) record {
 		if f.Stack != "" {
 			attrs["stack"] = f.Stack
 		}
-		attrs["source"] = f.Log.Source
-		attrs["code"] = f.Log.Code
+		f.Log.Put(attrs)
 	}
 	if e := f.Event; e != nil {
 		r.Kind = "host"

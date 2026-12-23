@@ -18,7 +18,8 @@ Every record passes the same redaction boundary before it is stored, counted or 
    `infra.event` (`request.start` or `request.finish`), `infra.request_id`, trace ID, span ID,
    parent span ID and span kind (lower-case, for example `server`). Health-check routes are
    discarded.
-3. Host-helper frames (container lifecycle, task samples, allowlisted log classifications) join the
+3. Host-helper frames (container lifecycle, task samples, classified errors with their masked
+   message, checked and masked again on arrival) join the
    same handoff through one helper, `pipeline.host`, which also forwards coordinator observations and
    task-loss pins.
 4. Admission is a non-blocking channel of 1,024 records. When it is full the record is dropped,
@@ -42,6 +43,9 @@ Every record passes the same redaction boundary before it is stored, counted or 
   host helper pins `task_loss` for five minutes before and two after the loss. Pins are queued (64)
   and applied off the receiver and heartbeat paths, persist across restarts, cover at most seven
   minutes, and expire one hour after onset. Retries never extend them.
+- Error records include the same masked message, exception and location that are exported. If they do
+  not fit in a 4 KiB record, the error is kept without its text. Recordings from versions without
+  messages stay readable.
 - If the directory is unavailable the agent keeps running; `local_recording` is simply not reported
   and each unrecorded record is counted as a drop.
 
@@ -71,8 +75,13 @@ carry only `service.name` (the installed service) and `host.name` (the installed
   traces are queued per tick, failures first. Span names are route templates; trace, span and parent
   IDs and the kind are preserved.
 - **Logs:** only allowlisted host error classifications (`container_logs`, `gunicorn_logs`,
-  `kernel`, `docker` with their closed codes). The body is `"<source> <code>"`; attributes are
-  source, code, approved workload and task, or stack, and a gap flag. No original log text.
+  `kernel`, `docker` with their closed codes). For container and Gunicorn errors the body is the
+  masked log message, followed by the exception and its location when known, for example
+  `ERROR shop.cart failed | ValueError: bad quantity at cart/views.py:42 in post`. Masking is best
+  effort; [inputs.md](inputs.md#error-messages) lists what is sent and masked. Without a usable
+  message, and for `kernel` and `docker`, the body is `"<source> <code>"`. Attributes are source,
+  code, approved workload and task, or stack, a gap flag, and when known `exception.type`,
+  `code.file.path`, `code.line.number` and `code.function.name`.
   Request lifecycle logs stay local.
 - **Metrics:** per-route delta counters each minute, counted from every server span before sampling
   and once per request (child spans are not ingress): `infra.http.requests`, `infra.http.errors`,

@@ -152,6 +152,11 @@ func readFrames(r io.Reader, cfg *config.RuntimeConfig, consume func(Frame)) err
 				f.Event.Deaths = 1
 			}
 		}
+		if f.Log != nil {
+			// Mask and check the helper's text again before anything uses it.
+			clean := f.Log.Clean()
+			f.Log = &clean
+		}
 		if !f.valid(cfg) {
 			return invalid
 		}
@@ -210,6 +215,7 @@ func Serve(ctx context.Context, cfg *config.RuntimeConfig) error {
 		obs := &observer{cfg: cfg, api: api, out: conn, files: inputs.Files{}, journal: inputs.Journal}
 		src := EventSource{Selector: cfg.Workloads, CursorPath: checkpoint, Now: cfg.Now, Open: api.events, obs: obs, gap: func() { obs.degraded = true }}
 		_ = Collect(ctx, src, obs.emit)
+		obs.drain()
 		_ = conn.Close()
 	}
 	return nil
@@ -237,6 +243,7 @@ type observer struct {
 		Discover() ([]string, error)
 		Usage(string) (inputs.Usage, error)
 		Poll(*inputs.Tail, string, inputs.Task, *inputs.Mount, time.Time) ([]inputs.Log, bool)
+		Flush(*inputs.Tail) []inputs.Log
 	}
 	journal       func(context.Context, time.Time) ([]inputs.Fact, error)
 	tasks         map[string]*tracked
@@ -354,7 +361,7 @@ func (o *observer) enrich(ctx context.Context, e *HostEvent) error {
 		e.MemoryPct = v.MemoryPct
 	}
 	if current := o.tasks[e.id]; current != nil {
-		if err := o.pollLogs(current, e.id, now, nil, nil); err != nil {
+		if err := o.finishLogs(current, e.id, now); err != nil {
 			return err
 		}
 	}
@@ -440,7 +447,7 @@ func (o *observer) discover(ctx context.Context, now time.Time) error {
 	} else {
 		for id, t := range o.tasks {
 			if !slices.Contains(ids, id) {
-				if err := o.pollLogs(t, id, now, nil, nil); err != nil {
+				if err := o.finishLogs(t, id, now); err != nil {
 					return err
 				}
 				o.retire(id, t.window.Task, now.UnixMilli(), now.UnixMilli())
@@ -543,8 +550,38 @@ func (o *observer) pollLogs(t *tracked, id string, now time.Time, visited map[st
 	}
 	return nil
 }
+
+// finishLogs reads a task's logs for the last time. An error still waiting for
+// its traceback is sent as it is; in a shared volume that is merely early.
+func (o *observer) finishLogs(t *tracked, id string, now time.Time) error {
+	if err := o.pollLogs(t, id, now, nil, nil); err != nil {
+		return err
+	}
+	if err := o.send(t, o.files.Flush(&t.container), nil, false); err != nil {
+		return err
+	}
+	if t.mount == nil || o.shared[t.mount.Name] == nil {
+		return nil
+	}
+	return o.send(t, o.files.Flush(o.shared[t.mount.Name]), t.mount, false)
+}
+
+// drain sends every waiting error before the connection closes.
+func (o *observer) drain() {
+	for _, t := range o.tasks {
+		if o.send(t, o.files.Flush(&t.container), nil, false) != nil {
+			return
+		}
+		if t.mount != nil && o.shared[t.mount.Name] != nil && o.send(t, o.files.Flush(o.shared[t.mount.Name]), t.mount, false) != nil {
+			return
+		}
+	}
+}
 func (o *observer) logs(t *tracked, id string, now time.Time, tail *inputs.Tail, mount *inputs.Mount) (bool, error) {
 	logs, gap := o.files.Poll(tail, id, t.window.Task, mount, now)
+	return !gap, o.send(t, logs, mount, gap)
+}
+func (o *observer) send(t *tracked, logs []inputs.Log, mount *inputs.Mount, gap bool) error {
 	for _, l := range logs {
 		f := Frame{At: l.At, Log: &l, Gap: gap}
 		if mount != nil {
@@ -554,10 +591,10 @@ func (o *observer) logs(t *tracked, id string, now time.Time, tail *inputs.Tail,
 			f.Evidence = &e
 		}
 		if err := writeFrame(o.out, o.cfg, f); err != nil {
-			return false, err
+			return err
 		}
 	}
-	return !gap, nil
+	return nil
 }
 func (o *observer) sample(ctx context.Context, now time.Time, connected bool) error {
 	d := o.cfg.Settings.Diagnostics

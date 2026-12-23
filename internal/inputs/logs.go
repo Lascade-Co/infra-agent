@@ -28,6 +28,7 @@ type Log struct {
 	At     int64  `json:"at"`
 	Source string `json:"source"`
 	Code   string `json:"code"`
+	Text
 }
 
 func (l Log) Valid() bool {
@@ -42,18 +43,53 @@ func (l Log) Valid() bool {
 	return false
 }
 
-// Retain only file identity and position, never the bytes of a partial line.
+// Retain only file identity, position and at most one masked error, never the
+// bytes of a partial line.
 type Tail struct {
-	info   os.FileInfo
-	offset int64
-	skip   bool
+	info    os.FileInfo
+	offset  int64
+	skip    bool
+	partial [2]bool // the previous stderr or stdout row was not a whole line
+	pending *pending
+}
+
+// Flush gives up waiting for a traceback, before the reader is discarded.
+func (Files) Flush(t *Tail) []Log { return t.flush() }
+
+func (t *Tail) flush() []Log {
+	if t.pending == nil {
+		return nil
+	}
+	l := t.pending.done()
+	t.pending = nil
+	return []Log{l}
 }
 
 const readBudget = 32 << 10
 
+// Docker splits a very long line into rows; only the last one ends the line.
+var lineEnd = []byte(`\n","stream":`)
+
+// settled is how long a file must be quiet before a traceback that is not
+// there yet is no longer expected.
+const settled = 2 * time.Second
+
 // Poll follows only a selected container's JSON log or its explicitly verified
 // Gunicorn volume. On initial attach, start at EOF. Never follow rotated names.
+// The newest error can wait for its traceback until the end of the next poll.
 func (fs Files) Poll(t *Tail, id string, task Task, mount *Mount, now time.Time) ([]Log, bool) {
+	logs, gap := fs.poll(t, id, task, mount, now)
+	if p := t.pending; p != nil {
+		if p.held || now.Sub(t.info.ModTime()) >= settled {
+			logs = append(logs, t.flush()...)
+		} else {
+			p.held = true
+		}
+	}
+	return logs, gap
+}
+
+func (fs Files) poll(t *Tail, id string, task Task, mount *Mount, now time.Time) ([]Log, bool) {
 	if !ContainerID.MatchString(id) || !config.Workload(task.Workload) || task.TaskID == "" {
 		return nil, true
 	}
@@ -82,23 +118,27 @@ func (fs Files) Poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 		t.offset = info.Size()
 		return nil, false
 	}
+	var logs []Log
 	gap := !os.SameFile(t.info, info) || info.Size() < t.offset
 	if gap {
+		logs = t.flush()
 		*t = Tail{info: info}
 	}
+	t.info = info
 	if info.Size()-t.offset > readBudget {
+		logs = append(logs, t.flush()...)
 		t.offset = info.Size() - readBudget
 		t.skip = true
 		gap = true
 	}
 	if info.Size() == t.offset {
-		return nil, gap
+		return logs, gap
 	}
 	b, err := io.ReadAll(io.NewSectionReader(f, t.offset, info.Size()-t.offset))
 	if err != nil {
-		return nil, true
+		return logs, true
 	}
-	var logs []Log
+	seen := 0
 	for len(b) > 0 {
 		line, rest, ok := bytes.Cut(b, []byte{'\n'})
 		if !ok {
@@ -111,16 +151,18 @@ func (fs Files) Poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 		}
 		t.offset += int64(len(line) + 1)
 		b = rest
-		if t.skip {
+		if t.skip || len(line) > 8192 {
+			gap = gap || !t.skip
 			t.skip = false
-			continue
-		}
-		if len(line) > 8192 {
-			gap = true
+			if mount == nil && !bytes.Contains(line, lineEnd) {
+				t.partial = [2]bool{true, true}
+			}
 			continue
 		}
 		at := now
 		msg := string(line)
+		stream := ""
+		whole := true
 		if mount == nil {
 			var row struct {
 				Log, Stream string
@@ -135,9 +177,15 @@ func (fs Files) Poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 			}
 			msg = row.Log
 			at = row.Time
-		}
-		if healthPath.MatchString(msg) {
-			continue
+			stream = row.Stream
+			// The rest of a split line can begin inside a value, so its text
+			// can be neither masked nor followed.
+			partial := &t.partial[0]
+			if stream == "stdout" {
+				partial = &t.partial[1]
+			}
+			whole = !*partial
+			*partial = !strings.HasSuffix(msg, "\n")
 		}
 		code := ""
 		switch {
@@ -148,13 +196,22 @@ func (fs Files) Poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 		case strings.Contains(msg, "[ERROR]"), strings.HasPrefix(msg, "ERROR "):
 			code = "error"
 		}
-		if code != "" {
-			if len(logs) >= 16 {
-				gap = true
+		if p := t.pending; p != nil && p.stream == stream && whole {
+			if p.follow(msg, code != "") {
 				continue
 			}
-			logs = append(logs, Log{at.UnixMilli(), source, code})
+			logs = append(logs, t.flush()...)
 		}
+		if code == "" || healthPath.MatchString(msg) {
+			continue
+		}
+		logs = append(logs, t.flush()...)
+		if seen >= 16 {
+			gap = true
+			continue
+		}
+		seen++
+		t.pending = newPending(at.UnixMilli(), source, code, stream, msg, whole)
 	}
 	return logs, gap
 }
@@ -212,9 +269,9 @@ func parseJournal(r io.Reader, now time.Time) ([]Fact, error) {
 			} else if container == "" {
 				continue
 			}
-			facts = append(facts, Fact{Log{at.UnixMilli(), "kernel", code}, container})
+			facts = append(facts, Fact{Log{At: at.UnixMilli(), Source: "kernel", Code: code}, container})
 		} else if row.Unit == "docker.service" && len(row.Priority) == 1 && row.Priority >= "0" && row.Priority <= "3" {
-			facts = append(facts, Fact{Log: Log{at.UnixMilli(), "docker", "daemon_error"}})
+			facts = append(facts, Fact{Log: Log{At: at.UnixMilli(), Source: "docker", Code: "daemon_error"}})
 		}
 	}
 }

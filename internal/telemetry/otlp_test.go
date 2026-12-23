@@ -348,3 +348,40 @@ func TestRequestsUseTheRemainingAllowance(t *testing.T) {
 		t.Fatalf("kept %d spans in %d bytes with %d remaining, drops %d", kept, bytes, room, b.Drops())
 	}
 }
+
+func TestErrorLogCarriesItsMaskedMessage(t *testing.T) {
+	f := &fake{}
+	e := exporter(t, f)
+	attrs := map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "t1", "message": "ERROR cart user_id=7", "exception": "shop.errors.Empty", "detail": "for jo@example.com", "file": "cart/views.py", "line": "42", "function": "get"}
+	logs := []recording.RedactedRecord{
+		{Kind: "log", At: epoch.UnixMilli(), Attrs: attrs},
+		{Kind: "log", At: epoch.UnixMilli(), Attrs: map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "t1", "message": "ERROR alone"}},
+		{Kind: "log", At: epoch.UnixMilli(), Attrs: map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "t1", "message": "two\nlines"}},
+		{Kind: "log", At: epoch.UnixMilli(), Attrs: map[string]string{"source": "docker", "code": "daemon_error", "message": "SECRET"}},
+	}
+	if err := e.Logs(t.Context(), logs); err != nil || e.Drops() != 0 {
+		t.Fatal(err, e.Drops())
+	}
+	if attrs["message"] != "ERROR cart user_id=7" {
+		t.Error("changed the caller's record")
+	}
+	ld, err := (&plog.ProtoUnmarshaler{}).UnmarshalLogs(f.bodies[0])
+	if err != nil || ld.LogRecordCount() != 4 {
+		t.Fatal(err)
+	}
+	records := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	for i, want := range []string{"ERROR cart user_id=… | shop.errors.Empty: for … at cart/views.py:42 in get", "ERROR alone", "container_logs error", "docker daemon_error"} {
+		if got := records.At(i).Body().Str(); got != want {
+			t.Errorf("body %q, want %q", got, want)
+		}
+	}
+	got := records.At(0).Attributes().AsRaw()
+	for k, want := range map[string]any{"infra.source": "container_logs", "infra.code": "error", "infra.workload": "shop/web", "infra.task_id": "t1", "exception.type": "shop.errors.Empty", "code.file.path": "cart/views.py", "code.line.number": int64(42), "code.function.name": "get"} {
+		if got[k] != want {
+			t.Errorf("%s = %v, want %v", k, got[k], want)
+		}
+	}
+	if len(got) != 8 || records.At(1).Attributes().Len() != 4 {
+		t.Errorf("unexpected attributes: %v", got)
+	}
+}

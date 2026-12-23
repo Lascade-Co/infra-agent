@@ -93,6 +93,8 @@ func (fs *fakeFiles) Poll(*inputs.Tail, string, inputs.Task, *inputs.Mount, time
 	return nil, false
 }
 
+func (fs *fakeFiles) Flush(*inputs.Tail) []inputs.Log { return nil }
+
 func offlineObserver(t *testing.T, out *bytes.Buffer) *observer {
 	t.Helper()
 	return &observer{cfg: publicConfig(t), files: &fakeFiles{missing: true}, out: out, state: &cursor{}, path: filepath.Join(t.TempDir(), "cursor"), api: engine(transport(func(*http.Request) (*http.Response, error) { return nil, os.ErrNotExist })), journal: func(context.Context, time.Time) ([]inputs.Fact, error) { return nil, nil }}
@@ -514,5 +516,114 @@ func TestInspectSanitizesAndMissingJournalDegrades(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"degraded":true`) {
 		t.Fatal("journal failure not exposed")
+	}
+}
+
+// The agent masks and checks the helper's text again. Bad text costs only the
+// text: the frame, and the error it carries, survive.
+func TestLogTextIsNotTrusted(t *testing.T) {
+	cfg := publicConfig(t)
+	send := func(text inputs.Text) inputs.Log {
+		t.Helper()
+		l := inputs.Log{At: when.UnixMilli(), Source: "gunicorn_logs", Code: "error", Text: text}
+		var buf bytes.Buffer
+		if err := writeFrame(&buf, cfg, Frame{At: l.At, Log: &l, Stack: "shop"}); err != nil {
+			t.Fatal(err)
+		}
+		var got []Frame
+		if err := readFrames(&buf, cfg, func(f Frame) { got = append(got, f) }); err != io.EOF || len(got) != 1 || got[0].Log.Code != "error" || got[0].Log.At != l.At {
+			t.Fatalf("lost error: %v %+v", err, got)
+		}
+		return *got[0].Log
+	}
+	good := inputs.Text{Message: "[ERROR] <a> & 'b' …", Exception: "KeyError", Detail: "'x'", File: "a.py", Line: 1, Function: "<module>"}
+	if got := send(good); got.Text != good {
+		t.Fatalf("changed: %+v", got)
+	}
+	if got := send(inputs.Text{Message: "mail jo@example.com", Exception: "KeyError"}); got.Message != "mail …" || got.Exception != "KeyError" {
+		t.Fatalf("not masked again: %+v", got)
+	}
+	for _, bad := range []inputs.Text{{Message: strings.Repeat("x", 501)}, {Message: "a\nb"}, {Message: "ok", Exception: "a b"}, {Exception: "KeyError"}} {
+		if got := send(bad); got.Text != (inputs.Text{}) {
+			t.Errorf("accepted %+v", got)
+		}
+	}
+	// v0.1.1 frames have no text.
+	if got := send(inputs.Text{}); got.Body() != "gunicorn_logs error" {
+		t.Errorf("old frame: %+v", got)
+	}
+}
+
+// waitingFiles holds one error per reader, as if its traceback could follow.
+type waitingFiles struct {
+	fakeFiles
+	waiting map[*inputs.Tail]inputs.Log
+	gone    bool
+}
+
+func (fs *waitingFiles) Discover() ([]string, error) {
+	if fs.gone {
+		return nil, nil
+	}
+	return fs.fakeFiles.Discover()
+}
+
+func (fs *waitingFiles) Poll(tail *inputs.Tail, _ string, _ inputs.Task, m *inputs.Mount, at time.Time) ([]inputs.Log, bool) {
+	l := inputs.Log{Source: "container_logs", Code: "error", At: at.UnixMilli(), Text: inputs.Text{Message: "ERROR last"}}
+	if m != nil {
+		l.Source = "gunicorn_logs"
+	}
+	fs.waiting[tail] = l
+	return nil, false
+}
+func (fs *waitingFiles) Flush(tail *inputs.Tail) []inputs.Log {
+	l, ok := fs.waiting[tail]
+	delete(fs.waiting, tail)
+	if !ok {
+		return nil
+	}
+	return []inputs.Log{l}
+}
+
+func TestWaitingErrorsOutliveTheirReader(t *testing.T) {
+	mount := inputs.Mount{Type: "volume", Driver: "local", Name: "shop_gunicorn_logs", Source: "/var/lib/docker/volumes/shop_gunicorn_logs/_data", Destination: "/var/log/gunicorn"}
+	for name, end := range map[string]func(*observer) error{
+		"death": func(o *observer) error {
+			e, _, _ := NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+			return o.enrich(t.Context(), e)
+		},
+		"removal": func(o *observer) error {
+			o.files.(*waitingFiles).gone = true
+			o.nextDiscovery = time.Time{}
+			return o.discover(t.Context(), when)
+		},
+		"disconnect": func(o *observer) error { o.drain(); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			o := offlineObserver(t, &out)
+			o.files = &waitingFiles{waiting: map[*inputs.Tail]inputs.Log{}}
+			o.track(cid, &tracked{window: inputs.Window{Task: inputs.Task{Workload: "shop/web", TaskID: "task1"}}, mount: &mount})
+			if err := o.sample(t.Context(), when, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range frames(t, o, &out) {
+				if f.Log != nil {
+					t.Fatal("did not wait")
+				}
+			}
+			if err := end(o); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]int{}
+			for _, f := range frames(t, o, &out) {
+				if f.Log != nil {
+					got[f.Log.Source+" "+f.Log.Message+" "+f.Stack]++
+				}
+			}
+			if len(got) != 2 || got["container_logs ERROR last "] != 1 || got["gunicorn_logs ERROR last shop"] != 1 {
+				t.Fatalf("lost or repeated: %v", got)
+			}
+		})
 	}
 }

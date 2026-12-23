@@ -49,9 +49,15 @@ strings, headers, cookies, bodies, user IDs, SQL, environment variables and mess
 Health-check routes are discarded. Senders must set `service.name` to the canonical service in
 `config.yaml`; other resources and anything carrying replay markers are dropped and counted.
 
+Errors in selected container logs and Gunicorn error logs are the exception: their message is sent,
+with the final exception and its location. It is masked in the root helper, checked and masked again by
+the agent, cut to about 500 bytes, and only for lines already classified as errors. Masking emails,
+addresses, tokens, secrets, query strings and user identifiers is **best effort**: applications must not
+log what may never leave the node. See [docs/inputs.md](docs/inputs.md#error-messages).
+
 Accepted records are written to the bounded local recording (every span, including a request start
 without a finish), counted into per-route RED metrics before sampling, and tail-sampled. Only failed
-or slow traces, allowlisted error classifications and RED deltas go to the installed OTLP origin,
+or slow traces, allowlisted errors with their masked message, and RED deltas go to the installed OTLP origin,
 within one per-host minute of 20 traces, 50 error records and 1 MiB including retries. With
 `memory_high` enabled the host-metrics receiver also evaluates host memory. Replay upload and
 `request_stalled` paging are held. See [docs/replay.md](docs/replay.md).

@@ -70,6 +70,10 @@ func write(t *testing.T, root, path, data string) string {
 	if err := os.WriteFile(p, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// Quiet for a while, so no error waits for a traceback.
+	if err := os.Chtimes(p, now, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 	return p
 }
 func TestCgroupFiles(t *testing.T) {
@@ -109,8 +113,8 @@ func TestLogRotationAndRedaction(t *testing.T) {
 		t.Fatalf("lost logs: %+v %t", logs, gap)
 	}
 	b, _ := json.Marshal(logs)
-	if bytes.Contains(b, []byte("SECRET")) || bytes.Contains(b, []byte("user_id")) {
-		t.Fatal("leaked log")
+	if bytes.Contains(b, []byte("private")) || logs[0].Message != "[ERROR] SECRET user_id=…" {
+		t.Fatalf("leaked or lost message: %s", b)
 	}
 	if logs, _ = fs.Poll(&tail, id, task, nil, now); len(logs) != 0 {
 		t.Fatal("duplicate")
