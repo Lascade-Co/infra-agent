@@ -119,3 +119,17 @@ func TestCanonicalFixtures(t *testing.T) {
 		t.Error("accepted a check outside the effective schema")
 	}
 }
+
+// Traces need no local token. Files written when they did still load.
+func TestReceiverTokenIsIgnored(t *testing.T) {
+	const line = "RECEIVER_TOKEN=synthetic-local-auth-CCCCCCCCCCCCCCC\n"
+	if !strings.Contains(private, line) {
+		t.Fatal("fixture")
+	}
+	for _, other := range []string{line, "", "RECEIVER_TOKEN=\n", "RECEIVER_TOKEN=short\n", "RECEIVER_TOKEN=synthetic-node-token-AAAAAAAAAAAAAAA\n"} {
+		cfg, err := Load(files(t, fixture(t), strings.Replace(private, line, other, 1)), fixedClock)
+		if err != nil || !cfg.Settings.Diagnostics.Traces.Enabled || cfg.OTLPToken == "" {
+			t.Errorf("%q: %v", other, err)
+		}
+	}
+}

@@ -28,24 +28,30 @@ COORDINATOR_ORIGIN=https://<coordinator domain>
 OTLP_ORIGIN=https://<telemetry domain>
 COORDINATOR_TOKEN=<node-scoped token>
 OTLP_TOKEN=<ingestion token>
-RECEIVER_TOKEN=<local sender token, required when traces are enabled>
 CREDENTIAL_GENERATION=<same integer as config.yaml>
 ```
 
 Origins are HTTPS domains only. Tokens are never read from `config.yaml` and are never serialized.
+`RECEIVER_TOKEN`, which earlier versions required for traces, is accepted and ignored.
 
 ## Data handling
 
-Routes keep only `/`, the reviewed pilot literals `u`, `orders`, `reset`, `api`, `status`, `healthcheck`
-and `ping`,
-and the placeholders `{id}`, `{pk}`, `{order_id}` and `{user_id}`. Every other
-segment becomes `{id}`, including plausible words and framework template labels. Values that are not
-paths become `unknown`. The vocabulary changes only through code review.
+Routes stay readable: ordinary words and named placeholders are kept, and Django and REST framework
+patterns such as `^ships/(?P<pk>[^/.]+)/$` become `/ships/{pk}/`. A segment that is all digits, has more
+than two digits, is longer than 40 bytes or contains other characters becomes `{id}`. Values that are not
+paths become `unknown`.
 
-The node-local OTLP/HTTP listener is bound to `127.0.0.1:4318`, requires the receiver bearer token and
-accepts only bounded uncompressed requests. Every pipeline ends in an in-house intake that rebuilds
-records from an allowlist and route templates before anything can be stored or exported. Query
-strings, headers, cookies, bodies, user IDs, SQL, environment variables and messages are removed.
+The OTLP/HTTP receiver is bound to `127.0.0.1:4318`, needs no token and accepts only bounded uncompressed
+requests. Containers reach it through a small forwarder that listens on port 4318 of the node's own address
+on the `docker_gwbridge` bridge and accepts only that bridge's subnet. Any process on the node, and any
+container attached to that bridge, can therefore send traces. Every pipeline ends in an in-house intake
+that rebuilds records from an allowlist before anything can be stored or exported.
+
+Traces are meant to be read by people who already have access to the node. Span names, SQL statements,
+paths, exception messages, code locations, hosts and IDs are kept. Credentials are not: query strings,
+passwords, tokens, cookies, API keys, authorization values and URL user information are masked, on a best
+effort basis. Headers, bodies, SQL parameters, environment variables and every attribute that is not on the
+[list](docs/replay.md#data-path) are dropped.
 Health-check routes are discarded. Senders must set `service.name` to the canonical service in
 `config.yaml`; other resources and anything carrying replay markers are dropped and counted.
 
@@ -56,7 +62,7 @@ addresses, tokens, secrets, query strings and user identifiers is **best effort*
 log what may never leave the node. See [docs/inputs.md](docs/inputs.md#error-messages).
 
 Accepted records are written to the bounded local recording (every span, including a request start
-without a finish), counted into per-route RED metrics before sampling, and tail-sampled. Only failed
+without a finish), counted into per-route RED metrics (at most 100 active routes, then `overflow`) before sampling, and tail-sampled. Only failed
 or slow traces, allowlisted errors with their masked message, and RED deltas go to the installed OTLP origin,
 within one per-host minute of 20 traces, 50 error records and 1 MiB including retries. With
 `memory_high` enabled the host-metrics receiver also evaluates host memory. Replay upload and

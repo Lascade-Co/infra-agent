@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -80,7 +81,7 @@ func span(trace, id, parent byte, kind, route string, attrs map[string]string) r
 func TestSelectedTracesUseApprovedIdentityAndFixedOrigin(t *testing.T) {
 	f := &fake{}
 	e := exporter(t, f)
-	root := span(1, 1, 0, "server", "/u/SECRET?token=SECRET", map[string]string{"http.request.method": "GET", "http.response.status_code": "503", "user_id": "SECRET", "infra.request_id": "1111111111111111"})
+	root := span(1, 1, 0, "server", "/u/48213?token=SECRET", map[string]string{"http.request.method": "GET", "http.response.status_code": "503", "user_id": "SECRET", "infra.request_id": "1111111111111111", "infra.event": "request.start"})
 	child := span(1, 2, 1, "client", "unknown", map[string]string{"http.status_code": "504"})
 	if err := e.Traces(t.Context(), [][]recording.RedactedRecord{{root, child}}); err != nil {
 		t.Fatal(err)
@@ -92,7 +93,7 @@ func TestSelectedTracesUseApprovedIdentityAndFixedOrigin(t *testing.T) {
 	if r.Method != http.MethodPost || r.URL.String() != "https://dest.example.com/otlp/v1/traces" || r.Header.Get("x-oneuptime-token") != token || r.Header.Get("Content-Type") != "application/x-protobuf" || r.Header.Get("Authorization") != "" || len(r.Header) != 2 {
 		t.Fatalf("wrong destination or headers: %s %v", r.URL, r.Header)
 	}
-	if bytes.Contains(f.bodies[0], []byte("SECRET")) || bytes.Contains(f.bodies[0], []byte("1111111111111111")) {
+	if bytes.Contains(f.bodies[0], []byte("SECRET")) || bytes.Contains(f.bodies[0], []byte("request.start")) {
 		t.Fatal("raw or non-allowlisted value exported")
 	}
 	td, err := (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces(f.bodies[0])
@@ -114,10 +115,10 @@ func TestSelectedTracesUseApprovedIdentityAndFixedOrigin(t *testing.T) {
 	if c.ParentSpanID() != (pcommon.SpanID{7: 1}) || c.SpanID() != (pcommon.SpanID{7: 2}) || c.Kind() != ptrace.SpanKindClient || c.Name() != "unknown" {
 		t.Fatal("child relationship lost")
 	}
-	if got := s.Attributes().AsRaw(); len(got) != 3 || got["http.route"] != "/u/{id}" || got["http.request.method"] != "GET" || got["http.response.status_code"] != int64(503) {
+	if got := s.Attributes().AsRaw(); len(got) != 4 || got["infra.request_id"] != "1111111111111111" || got["http.route"] != "/u/{id}" || got["http.request.method"] != "GET" || got["http.response.status_code"] != int64(503) {
 		t.Fatalf("span attributes: %v", got)
 	}
-	if got := c.Attributes().AsRaw(); got["http.response.status_code"] != int64(504) {
+	if got := c.Attributes().AsRaw(); len(got) != 1 || got["http.response.status_code"] != int64(504) {
 		t.Fatalf("legacy status not normalised: %v", got)
 	}
 	if s.StartTimestamp().AsTime() != epoch.Add(-6*time.Second) || s.EndTimestamp().AsTime() != epoch.Add(-6*time.Second+5500500*time.Microsecond) {
@@ -383,5 +384,70 @@ func TestErrorLogCarriesItsMaskedMessage(t *testing.T) {
 	}
 	if len(got) != 8 || records.At(1).Attributes().Len() != 4 {
 		t.Errorf("unexpected attributes: %v", got)
+	}
+}
+
+func TestSpansExportReadableNamesAndAttributes(t *testing.T) {
+	f := &fake{}
+	e := exporter(t, f)
+	query := span(1, 2, 1, "client", "unknown", map[string]string{"db.system.name": "postgresql", "db.query.text": `INSERT INTO "auth_token" ("key", "user_id") VALUES (%s, %s)`, "server.address": "db.example.com",
+		"exception.type": "shop.errors.Empty", "exception.message": "token=SECRET for jo@example.com", "code.file.path": "cart/views.py", "code.line.number": "42", "code.function.name": "get", "infra.workload": "shop/web", "other": "SECRET"})
+	query.Name = "INSERT auth_token"
+	job := span(1, 3, 1, "consumer", "unknown", map[string]string{"celery.task": "positions.refresh", "infra.workload": "other/SECRET"})
+	job.Name = "celery positions.refresh"
+	if err := e.Traces(t.Context(), [][]recording.RedactedRecord{{query, job}}); err != nil || bytes.Contains(f.bodies[0], []byte("SECRET")) {
+		t.Fatal("not exported or leaked", err)
+	}
+	td, err := (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces(f.bodies[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
+	want := map[string]any{"db.system.name": "postgresql", "db.query.text": `INSERT INTO "auth_token" ("key", "user_id") VALUES (%s, %s)`, "server.address": "db.example.com", "exception.type": "shop.errors.Empty",
+		"exception.message": "token=… for jo@example.com", "code.file.path": "cart/views.py", "code.line.number": int64(42), "code.function.name": "get", "infra.workload": "shop/web"}
+	if got := spans.At(0); got.Name() != "INSERT auth_token" || !maps.Equal(got.Attributes().AsRaw(), want) {
+		t.Errorf("%s %v", got.Name(), got.Attributes().AsRaw())
+	}
+	if got := spans.At(1); got.Name() != "celery positions.refresh" || !maps.Equal(got.Attributes().AsRaw(), map[string]any{"celery.task": "positions.refresh"}) {
+		t.Errorf("%s %v", got.Name(), got.Attributes().AsRaw())
+	}
+}
+
+// Twenty failing traces full of long statements still fit in one minute.
+func TestLargeTracesShareTheMinute(t *testing.T) {
+	f := &fake{}
+	e := exporter(t, f)
+	traces := make([][]recording.RedactedRecord, 20)
+	for i := range traces {
+		for id := range 128 {
+			s := span(byte(i+1), byte(id+1), 0, "client", "unknown", map[string]string{"db.system.name": "postgresql", "db.query.text": strings.Repeat("SELECT ", 140)})
+			s.Name = "SELECT vessels_vessel"
+			traces[i] = append(traces[i], s)
+		}
+	}
+	if err := e.Traces(t.Context(), traces); err != nil || e.Drops() != 0 {
+		t.Fatalf("%v, drops %d", err, e.Drops())
+	}
+	td, err := (&ptrace.ProtoUnmarshaler{}).UnmarshalTraces(f.bodies[0])
+	if err != nil || td.SpanCount() != 20*128 {
+		t.Fatal(err, td.SpanCount())
+	}
+	if q, _ := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("db.query.text"); !strings.HasPrefix(q.Str(), "SELECT SELECT") {
+		t.Fatalf("statement lost: %q", q.Str())
+	}
+	if len(traces[0][0].Attrs["db.query.text"]) != 980 {
+		t.Fatal("changed the caller's record")
+	}
+}
+
+func TestFitFindsTheLongestPrefix(t *testing.T) {
+	encode := func(v []int) ([]byte, error) { return make([]byte, 10*len(v)), nil }
+	for limit := range 12 {
+		for room := range 130 {
+			n, body, err := fit(make([]int, 10), limit, room, encode)
+			if want := min(limit, 10, room/10); n != want || len(body) != 10*n || err != nil {
+				t.Fatalf("limit %d room %d: %d, want %d", limit, room, n, want)
+			}
+		}
 	}
 }

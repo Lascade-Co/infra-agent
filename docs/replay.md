@@ -9,15 +9,38 @@ end and must not be described as available.
 
 Every record passes the same redaction boundary before it is stored, counted or exported:
 
-1. The loopback OTLP/HTTP receiver (`127.0.0.1:4318`, local bearer token, bounded uncompressed
-   bodies) hands each batch to the in-house intake. A resource must carry `service.name` equal to the
-   installed canonical service, exactly. Any other value, a missing value, or a replay marker
+1. The loopback OTLP/HTTP receiver (`127.0.0.1:4318`, no token, bounded uncompressed bodies of at
+   most 256 KiB) hands each batch to the in-house intake. A resource must carry `service.name` equal
+   to the installed canonical service, exactly. Any other value, a missing value, or a replay marker
    (`replayed`, `replay.*`) on a resource, scope, span or log discards the item and counts it as a
-   drop. Sender resource, scope, span-name, status-message and log-body values are never copied.
-2. The intake rebuilds a record from the allowlist: route template, method, HTTP status,
-   `infra.event` (`request.start` or `request.finish`), `infra.request_id`, trace ID, span ID,
-   parent span ID and span kind (lower-case, for example `server`). Health-check routes are
-   discarded.
+   drop. The resource attribute `infra.role` (`server` or `worker`) only selects a label, below. Other
+   resource and scope values, status messages and log bodies are never copied.
+2. The intake rebuilds a record from the allowlist. Request lifecycle logs keep the route template,
+   method, HTTP status, `infra.event` (`request.start` or `request.finish`), `infra.request_id` and
+   trace ID. Spans keep those, their IDs, parent and kind, their **name**, and these attributes:
+
+   | Attribute | Kept as |
+   | --- | --- |
+   | span name, `celery.task` | text, 200 bytes |
+   | `db.system.name` | lower-case identifier, 32 bytes |
+   | `db.query.text` | statement, 1,000 bytes; senders replace parameters with placeholders |
+   | `server.address` | host or address, 253 bytes |
+   | `url.path` | path without query or fragment, 500 bytes |
+   | `exception.type`, `exception.message` | 128 and 500 bytes |
+   | `code.file.path`, `code.line.number`, `code.function.name` | 160 bytes, a number, 100 bytes |
+
+   The agent adds `infra.workload`, the attribute error logs also carry, so that both can be filtered
+   together. It is always one of the configured `stack/service` workloads: the only one whose service
+   equals `infra.role`, or else the only one configured on the node. In any other case there is no label.
+   A sender cannot set it, and a recorded label that is no longer configured is dropped.
+
+   Text is one line of valid UTF-8; `…` marks a cut or a masked value. A value with the wrong shape is
+   dropped, never its span. Identifiers, emails, numbers, table and column names stay. Credentials are
+   masked: the value of a secret-looking name (`password`, `token`, `api_key`, `session`, `cookie` and
+   similar), bearer tokens, JWTs, `Authorization` and `Cookie` values, URL user information and query
+   strings, and long opaque tokens. In SQL, string literals are hidden only when the statement mentions a
+   secret-looking name. This is best effort: senders should not put credentials in span text. Any other
+   attribute is dropped. Health-check routes are discarded.
 3. Host-helper frames (container lifecycle, task samples, classified errors with their masked
    message, checked and masked again on arrival) join the
    same handoff through one helper, `pipeline.host`, which also forwards coordinator observations and
@@ -29,6 +52,21 @@ Every record passes the same redaction boundary before it is stored, counted or 
    fills admission and then drops), counts ingress RED **before** sampling, buffers candidate spans
    and feeds lifecycle events to the stall tracker.
 
+## Containers
+
+A container cannot reach the node's loopback address. With `traces.enabled` the agent also listens on
+port 4318 of the node's own address on `docker_gwbridge`, the bridge Docker Swarm attaches to its
+containers, and copies bytes to the loopback receiver. Senders use the container's default gateway on that
+bridge, for example `http://172.18.0.1:4318`.
+
+- The subnet comes from `/proc/net/route`; the node has its first address. Nothing listens on any other
+  address, and a connection from outside the subnet is closed at once.
+- At most 64 connections are open at a time; one more is closed at once and the sender retries. A
+  connection ends after 30 seconds without data.
+- The bridge is checked every ten seconds. While it is missing nothing listens, and the rest of the agent
+  is unaffected. When it returns, or its subnet changes, the forwarder listens again within ten seconds.
+- A host firewall must allow the bridge's subnet to reach port 4318 on the node.
+
 ## Local recording
 
 - Directory: `/var/lib/infra-agent/recordings`, the private systemd `StateDirectory` (0700). Config
@@ -37,6 +75,9 @@ Every record passes the same redaction boundary before it is stored, counted or 
 - Every accepted span is kept, not only sampled ones. A `request.start` is kept on its own, so a
   killed worker that never sends `request.finish` still leaves start evidence (route template,
   trace ID, request ID).
+- A record is at most 4 KiB. A larger span first shortens its statement, then its exception message, and
+  loses its other readable attributes only if that is not enough. Spans recorded before names were kept
+  are still readable and use their route as the name.
 - The oldest unpinned segments go first; pinned segments go when the budget still cannot be met.
   Clock and size limits win over pins. Truncation is counted.
 - Pins: a coordinator receipt `pinWindow` pins `incident`; an active `container_restart` from the
@@ -62,8 +103,9 @@ carry only `service.name` (the installed service) and `host.name` (the installed
   often arrives more than five seconds after the first child batch. A trace is decided five seconds
   after its first span **and** two seconds after its latest local root (a `server` or `consumer`
   span, or one without a parent). Lateness alone never drops a root, but capacity can: the sampler
-  tracks at most 1,024 undecided traces, and the buffer holds at most 128 spans per trace and 4,096
-  overall; a span beyond those limits is dropped and counted. Without a root, the trace is decided
+  tracks at most 1,024 undecided traces, and the buffer holds at most 128 spans per trace, 8,192
+  overall and an estimated 8 MiB, including selected traces that wait for the destination; a span beyond
+  those limits is dropped and counted. Without a root, the trace is decided
   60 seconds after its first span; a root arriving later is exported as its own fragment. A child
   arriving after its root's decision point is dropped and counted. A health-probe root is never
   stored, counted or exported. The sampler releases only its direct, non-root children and ignores
@@ -72,8 +114,10 @@ carry only `service.name` (the installed service) and `host.name` (the installed
   discards probe hints first when admission is at least a quarter full. A trace is selected when it
   has an OTel error or HTTP 5xx, or lasts at least
   `traces.slow_request_seconds`. Successful fast traces are never exported. At most 20 selected
-  traces are queued per tick, failures first. Span names are route templates; trace, span and parent
-  IDs and the kind are preserved.
+  traces are queued per tick, failures first. The span name is the sender's readable name, or the route
+  template when there is none; `http.route` is present only on spans that had one. The attributes listed
+  above, `infra.workload`, trace, span and parent IDs and the kind are preserved. A trace above about 48 KiB has its
+  statements shortened, so that twenty large traces fit in one minute.
 - **Logs:** only allowlisted host error classifications (`container_logs`, `gunicorn_logs`,
   `kernel`, `docker` with their closed codes). For container and Gunicorn errors the body is the
   masked log message, followed by the exception and its location when known, for example
@@ -142,7 +186,7 @@ or config value.
   clear only with independent proof that `request.finish` delivery has been continuous. The current
   Django integration emits no such attestation, so the agent treats the completion stream as
   unproven, sends nothing and never pages from silence. Lifecycle events also carry no trusted
-  workload (the receiver token is node-scoped), and the agent never guesses one; a computed
+  workload (any container of the node can send them), and the agent never guesses one; a computed
   transition is held and counted locally. Enabling it needs both a continuity attestation and a
   trusted workload attribution.
 - **Senders.** Applications must set `service.name` to the canonical service in `config.yaml`;

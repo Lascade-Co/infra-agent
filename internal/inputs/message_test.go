@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"infra-agent/internal/redact"
 )
 
 // container appends rows like Docker's json-file driver. The file was just
@@ -206,7 +208,7 @@ INFO end
 		"ERROR cart failed | requests.exceptions.HTTPError: 503 Server Error for url: https://…@api.example.com/v1?… at releases/…/cart/views.py:7 in get")
 	c.stderr("ERROR a\nTraceback (most recent call last):\n  File \"/srv/" + strings.Repeat("deep/", 60) + "end.py\", line 3, in f\nbad\x1b[0m\x00 line\nINFO\n")
 	logs, _ := c.poll()
-	if len(logs) != 1 || len(logs[0].File) > maxFile || !strings.HasSuffix(logs[0].File, "/deep/end.py") {
+	if len(logs) != 1 || len(logs[0].File) > redact.MaxFile || !strings.HasSuffix(logs[0].File, "/deep/end.py") {
 		t.Fatalf("long path: %+v", logs)
 	}
 }

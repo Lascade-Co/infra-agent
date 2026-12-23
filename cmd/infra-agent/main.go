@@ -93,6 +93,7 @@ func execute(ctx context.Context, args []string, out io.Writer) int {
 type paths struct {
 	ready, recordings string
 	transport         http.RoundTripper
+	forward           *forwarder // nil never listens for containers
 }
 
 // start validates and, in run mode, starts the agent. The readiness path is
@@ -117,7 +118,7 @@ func start(ctx context.Context, mode, path, ready string, out io.Writer) int {
 		fmt.Fprintln(out, "valid")
 		return 0
 	}
-	return run(ctx, cfg, paths{ready: ready, recordings: recordingsDir}, out)
+	return run(ctx, cfg, paths{ready: ready, recordings: recordingsDir, forward: newForwarder()}, out)
 }
 
 // load validates the files, the binary/config pairing and the fixed Collector
@@ -175,7 +176,14 @@ func run(ctx context.Context, cfg *config.RuntimeConfig, at paths, out io.Writer
 	}()
 	hostDone := make(chan struct{})
 	go func() { defer close(hostDone); hostevents.Subscribe(ctx, cfg, p.host) }()
-	defer func() { cancel(); <-hostDone; <-drained }()
+	forwarded := make(chan struct{})
+	go func() {
+		defer close(forwarded)
+		if at.forward != nil && cfg.Settings.Diagnostics.Traces.Enabled {
+			at.forward.run(ctx)
+		}
+	}()
+	defer func() { cancel(); <-hostDone; <-drained; <-forwarded }()
 	beat := func() {
 		body, err := heartbeat.Build(cfg, p.snapshot(boot))
 		if err == nil {
