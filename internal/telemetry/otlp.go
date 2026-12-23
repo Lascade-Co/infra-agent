@@ -4,6 +4,7 @@ package telemetry
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
@@ -36,6 +37,7 @@ import (
 const (
 	maxResponse = 64 << 10
 	attempts    = 2
+	traceShare  = 48 << 10 // about a twentieth of the shared minute's bytes
 )
 
 var (
@@ -163,16 +165,12 @@ var kinds = map[string]ptrace.SpanKind{
 	"consumer": ptrace.SpanKindConsumer, "internal": ptrace.SpanKindInternal,
 }
 
-// span rebuilds one OTLP span from the redacted record, re-applying the route
-// and attribute allowlist. Names are route templates, never sender names.
+// encodeSpan writes one record that Traces has already cleaned. Records from
+// before names were kept, and nameless spans, use their route as the name.
 func encodeSpan(out ptrace.Span, v recording.RedactedRecord) bool {
 	tid, ok1 := identifier(v.TraceID, 16)
 	sid, ok2 := identifier(v.SpanID, 8)
 	if v.Kind != "span" || !ok1 || !ok2 || v.At <= 0 || v.DurationMs < 0 || math.IsNaN(v.DurationMs) || v.DurationMs > 86_400_000 {
-		return false
-	}
-	attrs, route, err := redact.Redact(v.Attrs, v.Route)
-	if err != nil {
 		return false
 	}
 	out.SetTraceID(pcommon.TraceID(tid))
@@ -181,7 +179,7 @@ func encodeSpan(out ptrace.Span, v recording.RedactedRecord) bool {
 		out.SetParentSpanID(pcommon.SpanID(pid))
 	}
 	out.SetKind(kinds[v.SpanKind])
-	out.SetName(route)
+	out.SetName(cmp.Or(v.Name, v.Route))
 	start := time.UnixMilli(v.At)
 	out.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
 	out.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Duration(v.DurationMs * float64(time.Millisecond)))))
@@ -192,32 +190,75 @@ func encodeSpan(out ptrace.Span, v recording.RedactedRecord) bool {
 		out.Status().SetCode(ptrace.StatusCodeOk)
 	}
 	a := out.Attributes()
-	a.PutStr("http.route", route)
-	if m := attrs["http.request.method"]; m != "" {
-		a.PutStr("http.request.method", m)
+	if v.Route != "unknown" {
+		a.PutStr("http.route", v.Route)
 	}
-	for _, k := range []string{"http.response.status_code", "http.status_code"} {
-		if n, err := strconv.Atoi(attrs[k]); err == nil {
-			a.PutInt("http.response.status_code", int64(n))
-			break
+	for k, x := range v.Attrs {
+		switch k {
+		case "http.status_code", "http.response.status_code", "code.line.number":
+			if k == "http.status_code" {
+				if v.Attrs["http.response.status_code"] != "" {
+					continue
+				}
+				k = "http.response.status_code"
+			}
+			if n, err := strconv.Atoi(x); err == nil {
+				a.PutInt(k, int64(n))
+			}
+		case "infra.event":
+		default:
+			a.PutStr(k, x)
 		}
 	}
 	return true
 }
 
+// slim shortens the statements of one very large trace, so that it does not
+// use the bytes of every other trace in the same minute.
+func slim(trace []recording.RedactedRecord) {
+	for _, limit := range []int{400, 150, 0} {
+		size := 0
+		for _, v := range trace {
+			size += 150 + len(v.Name) + len(v.Route)
+			for k, x := range v.Attrs {
+				size += len(k) + len(x)
+			}
+		}
+		if size <= traceShare {
+			return
+		}
+		for _, v := range trace {
+			if q := redact.SQL(v.Attrs["db.query.text"], limit); limit > 0 && q != "" {
+				v.Attrs["db.query.text"] = q
+			} else {
+				delete(v.Attrs, "db.query.text")
+			}
+		}
+	}
+}
+
 // fit returns the longest prefix of at most limit items whose encoding fits
-// in room bytes. Zero means not even the first item fits.
+// in room bytes. Zero means not even the first item fits. More items never
+// encode smaller, so it searches instead of encoding every length.
 func fit[T any](items []T, limit, room int, encode func([]T) ([]byte, error)) (int, []byte, error) {
-	for n := min(limit, len(items)); n > 0; n-- {
-		body, err := encode(items[:n])
+	best, body := 0, []byte(nil)
+	for low, high := 1, min(limit, len(items)); low <= high; {
+		// Everything fits in the usual case: try that first.
+		n := high
+		if best > 0 || high < min(limit, len(items)) {
+			n = (low + high + 1) / 2
+		}
+		b, err := encode(items[:n])
 		if err != nil {
 			return 0, nil, err
 		}
-		if len(body) <= room {
-			return n, body, nil
+		if len(b) <= room {
+			best, body, low = n, b, n+1
+		} else {
+			high = n - 1
 		}
 	}
-	return 0, nil, nil
+	return best, body, nil
 }
 
 // deliver sends items in requests sized to what the shared minute has left,
@@ -281,13 +322,15 @@ func (e *Exporter) Traces(ctx context.Context, traces [][]recording.RedactedReco
 	for _, trace := range traces {
 		var keep []recording.RedactedRecord
 		for _, v := range trace {
-			if encodeSpan(ptrace.NewSpan(), v) {
-				keep = append(keep, v)
+			clean, err := recording.CleanSpan(v, e.workloads)
+			if v.Kind == "span" && err == nil && encodeSpan(ptrace.NewSpan(), clean) {
+				keep = append(keep, clean)
 			} else {
 				e.drops.Add(1)
 			}
 		}
 		if len(keep) > 0 {
+			slim(keep)
 			valid = append(valid, keep)
 		}
 	}

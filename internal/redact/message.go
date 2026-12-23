@@ -19,7 +19,9 @@ const maxMessage = 4 << 10
 // when it cannot be made stable. Masking is best effort: it removes values
 // that look private by their name or shape, and cannot recognise a bare name.
 // It repeats until nothing changes, so masking its result again is a no-op.
-func Message(text string, limit int) string {
+func Message(text string, limit int) string { return settle(text, limit, mask) }
+
+func settle(text string, limit int, mask func(string) string) string {
 	for range 8 {
 		next := shorten(mask(oneLine(text)), limit)
 		if next == text {
@@ -47,6 +49,9 @@ var (
 // oneLine removes colour codes, control and invisible characters and line
 // breaks. Text beyond the bound is cut at a space, never inside a value.
 func oneLine(s string) string {
+	if isLine(s) {
+		return s
+	}
 	cut := len(s) > maxMessage
 	if cut {
 		s = s[:maxMessage]
@@ -66,6 +71,22 @@ func oneLine(s string) string {
 		s = s[:max(0, strings.LastIndexByte(s, ' '))] + Hidden
 	}
 	return s
+}
+
+// isLine recognises the usual case without copying: printable ASCII with
+// single inner spaces, and no backslash that could be an escape.
+func isLine(s string) bool {
+	if len(s) > maxMessage {
+		return false
+	}
+	space := true
+	for i := range len(s) {
+		if s[i] < ' ' || s[i] > '~' || s[i] == '\\' || s[i] == ' ' && space {
+			return false
+		}
+		space = s[i] == ' '
+	}
+	return !space || s == ""
 }
 
 func shorten(s string, limit int) string {
@@ -94,14 +115,21 @@ func rules(pairs ...string) []rule {
 	return out
 }
 
+// Everything after ? or # in a URL or path. The sender's quote ends it.
+var query = rules(
+	`((?:://|/)[^\s?#"'<>]*[?#])(?:[^\s"'<>]|'[\w%&=+.-])+`, `${1}…`,
+	`(\?)[\w.%~\[\]-]+=(?:[^\s"'<>]|'[\w%&=+.-])*`, `${1}…`,
+)
+
+// URL credentials without a /, ? or # inside them.
+var userinfo = rules(`(://)[^\s/?#"'<>]*@`, `${1}…@`)
+
+const jwt = `eyJ[A-Za-z0-9_-]{6,}[A-Za-z0-9_.-]*`
+
 const person = `users?|customers?|accounts?|members?|profiles?|owners?|drivers?|players?|subscribers?|clients?|persons?|people|patients?|contacts?|devices?|uid`
 
 // Structured text first: later rules would otherwise split these values.
-var structured = rules(
-	// URL credentials, then everything after ? or #, then odd credentials.
-	`(://)[^\s/?#"'<>]*@`, `${1}…@`,
-	`((?:://|/)[^\s?#"'<>]*[?#])(?:[^\s"'<>]|'[\w%&=+.-])+`, `${1}…`,
-	`(\?)[\w.%~\[\]-]+=(?:[^\s"'<>]|'[\w%&=+.-])*`, `${1}…`,
+var structured = slices.Concat(userinfo, query, rules(
 	`(://)[^\s"'<>]*@`, `${1}…@`,
 	// Database errors quote the row that caused them.
 	`(Key \(.*?\)=\().*?(\) (?:already|is not|is still|is duplicated|conflicts)|\)\.?$|$)`, `${1}…${2}`,
@@ -109,12 +137,12 @@ var structured = rules(
 	`(?i)(\bvalues ?\().*`, `${1}…)`,
 	`(Duplicate entry ').*?(' for key|$)`, `${1}…${2}`,
 	`(invalid (?:input|value)[^:]{0,80}: ")[^"]*`, `${1}…`,
-)
+))
 
 // Values recognised by shape alone, after the named ones.
 var shaped = rules(
 	`[\pL\pN._%+-][\pL\pN._%+'-]*(?:@|%40)[\pL\pN-]+(?:\.[\pL\pN-]+)*`, `…`,
-	`eyJ[A-Za-z0-9_-]{6,}[A-Za-z0-9_.-]*`, `…`,
+	jwt, `…`,
 	`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`, `…`,
 	`/(home|Users)/[^\s/"'<>:,;)]+`, `/${1}/…`,
 	`(?i)0x[0-9a-f]{6,}`, `0x…`,
@@ -148,14 +176,14 @@ func mask(s string) string {
 	for _, r := range structured {
 		s = r.apply(s)
 	}
-	s = scan(named, s, maskNamed)
+	s = scan(namedValue, s, maskNamed)
 	s = scan(flagged, s, maskGroup)
 	s = scan(spoken, s, maskSpoken)
 	for _, r := range shaped {
 		s = r.apply(s)
 	}
 	s = scan(colons, s, maskAddress)
-	s = scan(opaque, s, maskOpaque)
+	s = maskOpaque(s, random, nil)
 	for _, r := range numeric {
 		s = r.apply(s)
 	}
@@ -197,7 +225,7 @@ func scan(re *regexp.Regexp, s string, find func(s string, m []int) (from, to in
 
 // key=value, key: value, "key": "value", 'key': 'value', ('key', 'value'),
 // key -> value, <key>value</key> and the same inside an escaped string.
-var named = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.$-]{0,63})(\\*["'\x60]|)[\])]? ?(!?[:=]{1,2}>?|,|-?>) ?`)
+var namedValue = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.$-]{0,63})(\\*["'\x60]|)[\])]? ?(!?[:=]{1,2}>?|,|-?>) ?`)
 
 type kind int
 
@@ -212,8 +240,9 @@ var (
 	headerKeys  = []string{"authorization", "cookie", "cookies"}
 	phraseKeys  = []string{"password", "passwd", "pwd", "passphrase", "passcode", "secret"}
 	strongParts = []string{"password", "passwd", "secret", "apikey", "accesskey", "privatekey", "credential", "signature", "sessionid", "csrf", "authorization", "cookie", "token"}
-	weakKeys    = []string{
-		"pass", "pw", "tokens", "key", "keys", "auth", "session", "sid", "sig", "hmac", "salt", "nonce", "dsn", "jwt", "bearer", "otp", "pin", "cvv", "cvc", "ssn", "iban", "passport",
+	weakKeys    = []string{"pass", "pw", "tokens", "key", "keys", "auth", "session", "sid", "sig", "hmac", "salt", "nonce", "dsn", "jwt", "bearer", "otp", "pin", "cvv", "cvc"}
+	personal    = []string{
+		"ssn", "iban", "passport",
 		"user", "uid", "uuid", "guid", "username", "userid", "login", "customer", "email", "emails", "phone", "mobile", "telephone", "msisdn", "imei", "udid", "idfa", "gaid",
 		"firstname", "lastname", "fullname", "surname", "nickname", "dob", "birthdate", "birthday", "address", "street", "postcode", "zipcode",
 		"lat", "lng", "lon", "long", "latitude", "longitude", "coord", "coords", "coordinate", "coordinates", "latlng", "latlon", "geo",
@@ -251,9 +280,10 @@ func words(name string) []string {
 	return out
 }
 
-// classify decides by the name alone. A bare "a.b.auth: text" is a logger or
+// classify decides by the name alone, for credentials only or for personal
+// values too. A bare "a.b.auth: text" is a logger or
 // module name followed by a message, unless its last word is unmistakable.
-func classify(name string, prose bool) kind {
+func classify(name string, prose, people bool) kind {
 	w := words(name)
 	if len(w) == 0 {
 		return public
@@ -272,7 +302,16 @@ func classify(name string, prose bool) kind {
 		return public
 	}
 	joined := strings.Join(w, "")
+	if !people && prose && (last == "key" || last == "keys") && len(w) == 1 {
+		return public // "duplicate key: 5" is not about a credential
+	}
 	if slices.Contains(weakKeys, last) || slices.Contains(weakKeys, joined) || slices.ContainsFunc(strongParts, func(p string) bool { return strings.Contains(joined, p) }) {
+		return private
+	}
+	if !people {
+		return public
+	}
+	if slices.Contains(personal, last) || slices.Contains(personal, joined) {
 		return private
 	}
 	if len(w) > 1 && slices.Contains(idParts, last) {
@@ -289,7 +328,10 @@ var (
 	failure = regexp.MustCompile(`^[A-Za-z_][\w.]*(?:Error|Exception|Warning|Timeout|DoesNotExist)\b`)
 )
 
-func maskNamed(s string, m []int) (int, int) {
+func maskNamed(s string, m []int) (int, int)  { return maskValue(s, m, true) }
+func maskSecret(s string, m []int) (int, int) { return maskValue(s, m, false) }
+
+func maskValue(s string, m []int, people bool) (int, int) {
 	name, at := s[m[2]:m[3]], m[1]
 	quote := s[m[4]:m[5]]
 	bare := quote == ""
@@ -301,7 +343,10 @@ func maskNamed(s string, m []int) (int, int) {
 	if bare && (sep == "," || sep == ">" && before != '<') {
 		return at, at
 	}
-	k := classify(name, bare && strings.Contains(sep, ":"))
+	k := classify(name, bare && strings.Contains(sep, ":"), people)
+	if !people && sep == "," && k != header {
+		return at, at // a list of names, not a pair
+	}
 	rest := s[at:]
 	if k == public || noValue.MatchString(rest) || k == private && failure.MatchString(rest) {
 		return at, at
@@ -474,48 +519,87 @@ func maskAddress(s string, m []int) (int, int) {
 	return from, to
 }
 
-// Keys, hashes and base64: long runs that mix letters and digits like no
-// identifier or path does.
-var opaque = regexp.MustCompile(`[A-Za-z0-9+/_-]{10,}={0,2}`)
+// maskOpaque hides keys, hashes and base64: long runs that mix letters and
+// digits like no identifier or path does. A run is at least ten characters of
+// [A-Za-z0-9+/_-] and its padding; known reports a path segment to keep.
+func maskOpaque(s string, random, known func(string) bool) string {
+	var out strings.Builder
+	done := 0
+	for from := 0; from < len(s); {
+		if !opaqueByte(s[from]) {
+			from++
+			continue
+		}
+		end := from
+		for end < len(s) && opaqueByte(s[end]) {
+			end++
+		}
+		to := end
+		for to < len(s) && to < end+2 && s[to] == '=' {
+			to++
+		}
+		if end-from >= 10 {
+			if a, b := opaque(s, from, end, to, random, known); b > a {
+				out.WriteString(s[done:a])
+				out.WriteString(Hidden)
+				done, to = b, b
+			}
+		}
+		from = to
+	}
+	if done == 0 {
+		return s
+	}
+	out.WriteString(s[done:])
+	return out.String()
+}
 
-func maskOpaque(s string, m []int) (int, int) {
-	from, to := m[0], m[1]
-	v := s[from:to]
-	padding := len(v) - len(strings.TrimRight(v, "="))
-	if len(v) >= 16 && (padding == 2 || padding == 1 && !wordAt(s, to) && (to == len(s) || strings.IndexByte(` "'([{`, s[to]) < 0)) {
+func opaqueByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '+' || c == '/' || c == '_' || c == '-'
+}
+
+// opaque returns the part of the run s[from:end], padded up to to, to hide.
+func opaque(s string, from, end, to int, random, known func(string) bool) (int, int) {
+	if to-from >= 16 && (to-end == 2 || to-end == 1 && !wordAt(s, to) && (to == len(s) || strings.IndexByte(` "'([{`, s[to]) < 0)) {
 		return from, to
 	}
-	to -= padding
 	// In a path, hide only the segment. Elsewhere / may be part of a key.
 	path := s[from] == '/' || from > 0 && strings.IndexByte("./:", s[from-1]) >= 0
 	start := from
-	for i := from; i <= to; i++ {
-		if i < to && strings.IndexByte("+/_-", s[i]) < 0 {
+	for i := from; i <= end; i++ {
+		if i < end && strings.IndexByte("+/_-", s[i]) < 0 {
 			continue
 		}
 		if random(s[start:i]) {
-			if !path {
-				return from, m[1]
-			}
 			a := strings.LastIndexByte(s[from:start], '/') + from + 1
-			return a, min(to, until(s, i, "/"))
+			b := min(end, until(s, i, "/"))
+			switch {
+			case known != nil && known(s[a:b]):
+				i = b
+			case path:
+				return a, b
+			default:
+				return from, to
+			}
 		}
 		start = i + 1
 	}
-	return to, to
+	return end, end
 }
 
 // random reports letters and digits that alternate or simply run too long.
 func random(s string) bool {
-	if len(s) < 10 {
-		return false
-	}
+	n := alternations(s)
+	return len(s) >= 10 && n >= 3 || len(s) >= 20 && n >= 1
+}
+
+func alternations(s string) int {
 	digit := func(i int) bool { return s[i] >= '0' && s[i] <= '9' }
-	changes := 0
+	n := 0
 	for i := 1; i < len(s); i++ {
 		if digit(i) != digit(i-1) {
-			changes++
+			n++
 		}
 	}
-	return changes >= 3 || changes >= 1 && len(s) >= 20
+	return n
 }

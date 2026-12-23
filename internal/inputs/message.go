@@ -9,12 +9,8 @@ import (
 )
 
 const (
-	maxText     = 500
-	maxDetail   = 300
-	maxType     = 128
-	maxFile     = 160
-	maxFunction = 100
-	maxLine     = 10_000_000
+	maxText   = 500
+	maxDetail = 300
 )
 
 // Text is the masked, bounded explanation of an application error. The root
@@ -28,12 +24,6 @@ type Text struct {
 	Function  string `json:"function,omitempty"`
 }
 
-var (
-	exceptionName = regexp.MustCompile(`^[A-Za-z_][\w.]*$`)
-	filePath      = regexp.MustCompile(`^[\pL\pN_.…+@ /-]+$`)
-	functionName  = regexp.MustCompile(`^[\pL\pN_.…<>]+$`)
-)
-
 // Clean trusts nothing it is given. One invalid field discards the whole text
 // but never the error: its source, code and time remain.
 func (l Log) Clean() Log {
@@ -45,8 +35,8 @@ func (l Log) Clean() Log {
 	for _, f := range []struct {
 		s     *string
 		limit int
-		shape *regexp.Regexp
-	}{{&t.Message, maxText, nil}, {&t.Exception, maxType, exceptionName}, {&t.Detail, maxDetail, nil}, {&t.File, maxFile, filePath}, {&t.Function, maxFunction, functionName}} {
+		shape func(string) bool
+	}{{&t.Message, maxText, nil}, {&t.Exception, redact.MaxType, redact.IsExceptionType}, {&t.Detail, maxDetail, nil}, {&t.File, redact.MaxFile, redact.IsFilePath}, {&t.Function, redact.MaxFunction, redact.IsFunction}} {
 		if *f.s == "" {
 			continue
 		}
@@ -54,11 +44,11 @@ func (l Log) Clean() Log {
 			return l
 		}
 		*f.s = redact.Message(*f.s, f.limit)
-		if *f.s == "" || f.shape != nil && !f.shape.MatchString(*f.s) {
+		if *f.s == "" || f.shape != nil && !f.shape(*f.s) {
 			return l
 		}
 	}
-	if t.Message == "" || t.Exception == "" && t.Detail != "" || t.File == "" && (t.Line != 0 || t.Function != "") || t.File != "" && (t.Line < 1 || t.Line > maxLine) {
+	if t.Message == "" || t.Exception == "" && t.Detail != "" || t.File == "" && (t.Line != 0 || t.Function != "") || t.File != "" && (t.Line < 1 || t.Line > redact.MaxLine) {
 		return l
 	}
 	l.Text = t
@@ -221,7 +211,7 @@ func (p *pending) follow(line string, isError bool) bool {
 // its last complete member.
 func (p *pending) raise(name, detail string) {
 	p.log.Exception, p.log.Detail = "", ""
-	if redact.Message(name, maxType) == name {
+	if redact.Message(name, redact.MaxType) == name {
 		p.log.Exception, p.log.Detail = strings.Clone(name), redact.Message(detail, maxDetail)
 	}
 	p.locate()
@@ -235,16 +225,16 @@ func (p *pending) locate() {
 		at = p.last
 	}
 	p.log.File, p.log.Line, p.log.Function = "", 0, ""
-	file := redact.Message(root.ReplaceAllString(library.ReplaceAllString(at.file, ""), ""), 4*maxFile)
-	if n := len(file) - maxFile + len(redact.Hidden); len(file) > maxFile {
+	file := redact.Message(root.ReplaceAllString(library.ReplaceAllString(at.file, ""), ""), 4*redact.MaxFile)
+	if n := len(file) - redact.MaxFile + len(redact.Hidden); len(file) > redact.MaxFile {
 		// The end of a path names the module.
-		file = redact.Message(redact.Hidden+strings.ToValidUTF8(file[n:], ""), maxFile)
+		file = redact.Message(redact.Hidden+strings.ToValidUTF8(file[n:], ""), redact.MaxFile)
 	}
-	if at.line < 1 || !filePath.MatchString(file) {
+	if at.line < 1 || !redact.IsFilePath(file) {
 		return
 	}
 	p.log.File, p.log.Line = file, at.line
-	if f := redact.Message(at.function, maxFunction); functionName.MatchString(f) {
+	if f := redact.Message(at.function, redact.MaxFunction); redact.IsFunction(f) {
 		p.log.Function = f
 	}
 }

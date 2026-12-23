@@ -27,6 +27,7 @@ type record = recording.RedactedRecord
 // redaction boundary: no raw pdata value is retained after it returns.
 // service is the installed canonical service. A resource that does not name
 // exactly that service is discarded, never relabelled or forwarded.
+// workloads are the configured ones, the only names a span can be labelled with.
 // memory receives only the host's used-memory ratio from the fixed scraper.
 type intake struct {
 	offer    func(record) bool
@@ -37,6 +38,8 @@ type intake struct {
 	probe    func(record) // excluded health-probe spans: identifiers only
 	drops    atomic.Uint64
 	lastHost atomic.Int64
+
+	workloads []string
 }
 
 const hostFresh = 3 * time.Minute
@@ -80,7 +83,9 @@ func replayed(m pcommon.Map) bool {
 	return false
 }
 
-func attributes(m pcommon.Map) (map[string]string, string) {
+// attributes copies only allowlisted keys. Span text is read from scalars, so
+// a nested value is never even formatted.
+func attributes(m pcommon.Map, span bool) (map[string]string, string) {
 	attrs := make(map[string]string, 4)
 	route := "unknown"
 	for k, v := range m.All() {
@@ -89,6 +94,10 @@ func attributes(m pcommon.Map) (map[string]string, string) {
 			route = v.AsString()
 		case "http.request.method", "http.response.status_code", "http.status_code", "infra.event", "infra.request_id":
 			attrs[k] = v.AsString()
+		default:
+			if span && redact.IsSpanText(k) && (v.Type() == pcommon.ValueTypeStr || v.Type() == pcommon.ValueTypeInt) {
+				attrs[k] = v.AsString()
+			}
 		}
 	}
 	return attrs, route
@@ -120,12 +129,37 @@ func (i *intake) approved(resource pcommon.Resource) bool {
 	return ok && i.service != "" && v.Type() == pcommon.ValueTypeStr && v.Str() == i.service
 }
 
+// workload names the configured workload a sender belongs to. infra.role only
+// chooses between them: the one workload whose service has that name, or else
+// the only workload on this node. Any doubt leaves the span without a label.
+func (i *intake) workload(resource pcommon.Resource) string {
+	role := ""
+	if v, ok := resource.Attributes().Get("infra.role"); ok && v.Type() == pcommon.ValueTypeStr {
+		role = v.Str()
+	}
+	match, n := "", 0
+	for _, w := range i.workloads {
+		if _, name, _ := strings.Cut(w, "/"); name == role {
+			match = w
+			n++
+		}
+	}
+	switch {
+	case n == 1:
+		return match
+	case len(i.workloads) == 1:
+		return i.workloads[0]
+	}
+	return ""
+}
+
 func (i *intake) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
 	for _, rs := range td.ResourceSpans().All() {
 		if !i.approved(rs.Resource()) || replayed(rs.Resource().Attributes()) {
 			i.drop(countSpans(rs))
 			continue
 		}
+		workload := i.workload(rs.Resource())
 		for _, ss := range rs.ScopeSpans().All() {
 			if replayed(ss.Scope().Attributes()) {
 				i.drop(ss.Spans().Len())
@@ -136,8 +170,15 @@ func (i *intake) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
 					i.drop(1)
 					continue
 				}
-				raw, route := attributes(s.Attributes())
-				attrs, template, err := redact.Redact(raw, route)
+				raw, route := attributes(s.Attributes(), true)
+				start, end := s.StartTimestamp().AsTime(), s.EndTimestamp().AsTime()
+				status := map[ptrace.StatusCode]string{ptrace.StatusCodeOk: "ok", ptrace.StatusCodeError: "error"}[s.Status().Code()]
+				// A clock step can end a span before it starts. The sampler
+				// rejects and counts it, as it does any invalid span.
+				ms := float64(end.Sub(start).Microseconds()) / 1000
+				clean, err := recording.CleanSpan(record{Name: s.Name(), At: start.UnixMilli(), DurationMs: max(ms, 0), Status: status, TraceID: trace(s.TraceID()), Route: route, Attrs: raw,
+					SpanID: spanID(s.SpanID()), ParentSpanID: spanID(s.ParentSpanID()), SpanKind: kinds[s.Kind()]}, nil)
+				clean.DurationMs = ms
 				if errors.Is(err, redact.ErrExcluded) {
 					// Never stored or exported; the sampler only learns that
 					// this trace is a probe so its children are released.
@@ -151,11 +192,10 @@ func (i *intake) ConsumeTraces(_ context.Context, td ptrace.Traces) error {
 					i.drop(1)
 					continue
 				}
-				route = template
-				start, end := s.StartTimestamp().AsTime(), s.EndTimestamp().AsTime()
-				status := map[ptrace.StatusCode]string{ptrace.StatusCodeOk: "ok", ptrace.StatusCodeError: "error"}[s.Status().Code()]
-				i.keep(record{Kind: "span", At: start.UnixMilli(), DurationMs: float64(end.Sub(start).Microseconds()) / 1000, Status: status, TraceID: trace(s.TraceID()), Route: route, Attrs: attrs,
-					SpanID: spanID(s.SpanID()), ParentSpanID: spanID(s.ParentSpanID()), SpanKind: kinds[s.Kind()]})
+				if workload != "" {
+					clean.Attrs[recording.WorkloadAttr] = workload
+				}
+				i.keep(clean)
 			}
 		}
 	}
@@ -190,7 +230,7 @@ func (i *intake) ConsumeLogs(_ context.Context, ld plog.Logs) error {
 					i.drop(1)
 					continue
 				}
-				raw, route := attributes(l.Attributes())
+				raw, route := attributes(l.Attributes(), false)
 				attrs, route, err := redact.Redact(raw, route)
 				if errors.Is(err, redact.ErrExcluded) {
 					continue

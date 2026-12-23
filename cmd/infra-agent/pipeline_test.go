@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -76,7 +77,7 @@ func spanBatch() ptrace.Traces {
 	} {
 		s := ss.Spans().AppendEmpty()
 		s.SetKind(v.kind)
-		s.SetName("SECRET")
+		s.SetName("GET /u/{id}?token=SECRET")
 		s.SetTraceID([16]byte{v.trace})
 		s.SetSpanID([8]byte{v.span})
 		if v.span == 2 {
@@ -85,7 +86,7 @@ func spanBatch() ptrace.Traces {
 		s.SetStartTimestamp(pcommon.NewTimestampFromTime(epoch.Add(-time.Duration(v.ms) * time.Millisecond)))
 		s.SetEndTimestamp(pcommon.NewTimestampFromTime(epoch))
 		s.Status().SetMessage("SECRET")
-		s.Attributes().PutStr("http.route", "/u/SECRET?token=SECRET")
+		s.Attributes().PutStr("http.route", "/u/48213?token=SECRET")
 		s.Attributes().PutInt("http.response.status_code", v.code)
 		s.Attributes().PutStr("db.statement", "SECRET")
 	}
@@ -104,7 +105,7 @@ func lifecycle(at time.Time, id, event string) plog.Logs {
 	l.Body().SetStr("SECRET")
 	l.Attributes().PutStr("infra.event", event)
 	l.Attributes().PutStr("infra.request_id", id)
-	l.Attributes().PutStr("http.route", "/orders/SECRET")
+	l.Attributes().PutStr("http.route", "/orders/48213?token=SECRET")
 	return ld
 }
 
@@ -264,7 +265,7 @@ func TestSelectedEvidenceAndUnsampledRED(t *testing.T) {
 			}
 			for _, s := range td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().All() {
 				traces[s.TraceID()] = true
-				if s.TraceID()[0] == 1 || s.Name() != "/u/{id}" {
+				if s.TraceID()[0] == 1 || s.Name() != "GET /u/{id}?…" {
 					t.Error("fast successful trace or raw name exported")
 				}
 				if s.Kind() == ptrace.SpanKindClient && s.ParentSpanID() == (pcommon.SpanID{1}) && s.SpanID() == (pcommon.SpanID{2}) {
@@ -560,7 +561,7 @@ func TestTraceBufferAndSelectionAreBounded(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	p.tick(now)
-	if p.spans != 0 || len(p.traces) != 0 || len(p.out) != 1 {
+	if p.spans != 0 || p.bytes != 0 || len(p.traces) != 0 || len(p.out) != 1 {
 		t.Fatalf("payloads not released: %d spans, %d traces, %d batches", p.spans, len(p.traces), len(p.out))
 	}
 	b := <-p.out
@@ -784,7 +785,7 @@ func TestMixedTraceAtCapacityKeepsRealRoot(t *testing.T) {
 			}
 			p.process(record{Kind: "probe", TraceID: trace, SpanID: id(130), SpanKind: "server", Route: "/ping/"})
 			p.tick(epoch.Add(time.Minute))
-			if len(p.out) != 1 || p.spans != 0 || len(p.traces) != 0 {
+			if len(p.out) != 1 || p.spans != 0 || p.bytes != 0 || len(p.traces) != 0 {
 				t.Fatal("wrong batch count or unreleased payloads")
 			}
 			b := <-p.out
@@ -952,4 +953,126 @@ func TestRejectedPinIsCountedOnce(t *testing.T) {
 	if d := q.snapshot("boot").TelemetryDrops; d != 1 {
 		t.Fatalf("rejected pin counted %d times", d)
 	}
+}
+
+// Readable spans differ widely in size, so the buffer is bounded in bytes,
+// and the traces that wait for a slow destination still count.
+func TestTraceBufferIsBoundedInBytes(t *testing.T) {
+	now := epoch
+	cfg := synthetic(t, func() time.Time { return now })
+	cfg.Settings.Diagnostics.LocalRecording.Enabled = false
+	p := newPipeline(cfg, private(t), &heartbeat.Queue{}, roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}))
+	defer p.close()
+	total := 0
+	fill := func(first int) {
+		for i := range maxBuffered {
+			r := record{Kind: "span", At: now.UnixMilli(), DurationMs: 1, Status: "error", Route: "/", SpanKind: "server", Name: "GET /",
+				TraceID: fmt.Sprintf("%032x", first+i/8), SpanID: fmt.Sprintf("%016x", first+i),
+				Attrs: map[string]string{"db.query.text": strings.Repeat("x ", 1000), "exception.message": strings.Repeat("y ", 1000)}}
+			p.process(r)
+			total++
+		}
+	}
+	fill(1)
+	kept := p.spans
+	if p.bytes > maxTraceBytes || p.bytes < maxTraceBytes*9/10 || kept >= maxBuffered || p.snapshot("boot").TelemetryDrops != uint64(total-kept) {
+		t.Fatalf("%d spans, %d bytes, drops %d", kept, p.bytes, p.snapshot("boot").TelemetryDrops)
+	}
+	now = now.Add(10 * time.Second)
+	p.tick(now)
+	b := <-p.out
+	if p.bytes != 0 || p.queued.Load() != b.bytes || b.bytes < 20*8*4000 {
+		t.Fatalf("buffered %d, queued %d of %d", p.bytes, p.queued.Load(), b.bytes)
+	}
+	// The destination is slow: what it still holds is not available again.
+	fill(1_000_000)
+	if p.bytes+b.bytes > maxTraceBytes || p.spans >= kept {
+		t.Fatalf("queued traces were not counted: %d + %d", p.bytes, b.bytes)
+	}
+	p.send(t.Context(), b)
+	if p.queued.Load() != 0 {
+		t.Fatalf("%d bytes never released", p.queued.Load())
+	}
+}
+
+// Fifty requests a second, twenty spans each, for as long as traces wait.
+func BenchmarkBufferedTraces(b *testing.B) {
+	now := epoch
+	var base goruntime.MemStats
+	goruntime.GC()
+	goruntime.ReadMemStats(&base)
+	cfg, err := config.LoadPublic(filepath.Join(must(os.Getwd()), "../../testdata/config/config.yaml"), func() time.Time { return now })
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfg.Settings.Diagnostics.LocalRecording.Enabled = false
+	query := `SELECT "vessels_vessel"."id", "vessels_vessel"."name", "vessels_vessel"."flag", "vessels_vessel"."built", "vessels_vessel"."owner_id" FROM "vessels_vessel" INNER JOIN "ports_visit" ON ("vessels_vessel"."id" = "ports_visit"."vessel_id") WHERE ("ports_visit"."port_id" = %s AND "vessels_vessel"."flag" = %s) ORDER BY "vessels_vessel"."name" ASC LIMIT 21`
+	p := newPipeline(cfg, b.TempDir(), &heartbeat.Queue{}, roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}))
+	defer p.close()
+	second := func(n int) {
+		for request := range 50 {
+			trace := n*50 + request + 1
+			for i := 20; i > 0; i-- {
+				td := ptrace.NewTraces()
+				rs := td.ResourceSpans().AppendEmpty()
+				rs.Resource().Attributes().PutStr("service.name", cfg.Service)
+				s := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				s.SetTraceID([16]byte{1, 12: byte(trace >> 24), 13: byte(trace >> 16), 14: byte(trace >> 8), 15: byte(trace)})
+				s.SetSpanID([8]byte{byte(i), 5: byte(trace >> 16), 6: byte(trace >> 8), 7: byte(trace)})
+				s.SetStartTimestamp(pcommon.NewTimestampFromTime(now))
+				s.SetEndTimestamp(pcommon.NewTimestampFromTime(now.Add(20 * time.Millisecond)))
+				if i == 1 {
+					s.SetKind(ptrace.SpanKindServer)
+					s.SetName("GET /ports/{pk}/vessels/")
+					s.Attributes().PutStr("http.route", "/ports/{pk}/vessels/")
+					s.Attributes().PutStr("url.path", "/ports/7/vessels/")
+					s.Attributes().PutInt("http.response.status_code", 200)
+				} else {
+					s.SetKind(ptrace.SpanKindClient)
+					s.SetParentSpanID([8]byte{1, 5: byte(trace >> 16), 6: byte(trace >> 8), 7: byte(trace)})
+					s.SetName("SELECT vessels_vessel")
+					s.Attributes().PutStr("db.system.name", "postgresql")
+					s.Attributes().PutStr("db.query.text", query)
+					s.Attributes().PutStr("server.address", "db.example.com")
+				}
+				_ = p.in.ConsumeTraces(b.Context(), td)
+			}
+			for len(p.live) > 0 {
+				p.process(<-p.live)
+			}
+		}
+		now = now.Add(time.Second)
+		p.tick(now)
+		for len(p.out) > 0 {
+			p.send(b.Context(), <-p.out)
+		}
+	}
+	n := 0
+	for ; n < 20; n++ {
+		second(n)
+	}
+	var full goruntime.MemStats
+	goruntime.GC()
+	goruntime.ReadMemStats(&full)
+	spans, estimate := p.spans, p.bytes
+	b.ReportAllocs()
+	for b.Loop() {
+		second(n)
+		n++
+	}
+	b.ReportMetric(float64(full.HeapAlloc-base.HeapAlloc)/(1<<20), "MiB-held")
+	b.ReportMetric(float64(estimate)/(1<<20), "MiB-estimated")
+	b.ReportMetric(float64(spans), "spans-held")
+	b.ReportMetric(float64(p.drops.Load())/float64(n*1000), "dropped/span")
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }

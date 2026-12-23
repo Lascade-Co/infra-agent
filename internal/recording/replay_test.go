@@ -135,7 +135,7 @@ func TestReplayReappliesRedaction(t *testing.T) {
 	}
 	// Simulate older data with a valid frame checksum but a weaker allowlist.
 	v.Attrs = map[string]string{"replayed": "false", "replay.operator": "a-secret", "body": "a-secret", "db.statement": "a-secret", "http.status_code": "401"}
-	v.Route = "/orders/a-secret?id=a-secret"
+	v.Route = "/orders/48213?id=a-secret"
 	b, err := json.Marshal(v)
 	if err != nil {
 		t.Fatal(err)

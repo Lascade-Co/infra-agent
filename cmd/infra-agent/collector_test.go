@@ -12,7 +12,7 @@ import (
 
 func TestRestrictedPipelines(t *testing.T) {
 	for _, tracing := range []bool{false, true} {
-		cfg := &config.RuntimeConfig{ReceiverToken: "synthetic-receiver-token-AAAAAAAA"}
+		cfg := &config.RuntimeConfig{}
 		cfg.Settings.Diagnostics.HostMetrics = true
 		cfg.Settings.Diagnostics.Traces.Enabled = tracing
 		c, err := newCollector(cfg, &intake{})

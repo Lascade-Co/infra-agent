@@ -127,7 +127,8 @@ func (t *pendingTrace) ready(now time.Time) bool {
 type spanKey struct{ trace, span string }
 
 // Policy's zero value is ready for concurrent use. Share one per host. It
-// retains identifiers and aggregates only; the caller bounds payload storage.
+// retains identifiers and aggregates only; the caller bounds payload storage,
+// by bytes as well as by count.
 type Policy struct {
 	mu       sync.Mutex
 	routes   map[string]*routeStats
@@ -253,7 +254,7 @@ func (p *Policy) label(now time.Time, route string) (string, *routeStats) {
 
 // Observe counts live ingress BEFORE tail admission. If buffer is true the
 // caller may retain a bounded sanitized span under s.TraceID until DrainTraces;
-// use the returned capped route label on normal export. Never buffer a false.
+// the returned capped label is the one its metrics use. Never buffer a false.
 func (p *Policy) Observe(now time.Time, s Span) (route string, buffer bool) {
 	if s.Replayed {
 		return "", false

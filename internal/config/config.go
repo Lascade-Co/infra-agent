@@ -32,7 +32,6 @@ type RuntimeConfig struct {
 	OTLPBase             string           `json:"-"`
 	NodeToken            string           `json:"-"`
 	OTLPToken            string           `json:"-"`
-	ReceiverToken        string           `json:"-"`
 	Now                  func() time.Time `json:"-"`
 }
 
@@ -189,7 +188,7 @@ func (cfg *RuntimeConfig) credentials(data []byte) error {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
-		if _, dup := kv[k]; !ok || dup || v == "" {
+		if _, dup := kv[k]; !ok || dup || v == "" && k != "RECEIVER_TOKEN" {
 			return bad
 		}
 		switch k {
@@ -198,7 +197,9 @@ func (cfg *RuntimeConfig) credentials(data []byte) error {
 			if !ok || !ValidDomain(host) {
 				return errors.New("invalid HTTPS origin")
 			}
-		case "COORDINATOR_TOKEN", "OTLP_TOKEN", "RECEIVER_TOKEN":
+		case "RECEIVER_TOKEN":
+			// Written for versions whose receiver needed it. Accepted and ignored.
+		case "COORDINATOR_TOKEN", "OTLP_TOKEN":
 			if !token.MatchString(v) {
 				return bad
 			}
@@ -211,8 +212,8 @@ func (cfg *RuntimeConfig) credentials(data []byte) error {
 		}
 		kv[k] = v
 	}
-	cfg.NodeToken, cfg.OTLPToken, cfg.ReceiverToken = kv["COORDINATOR_TOKEN"], kv["OTLP_TOKEN"], kv["RECEIVER_TOKEN"]
-	if cfg.NodeToken == "" || cfg.OTLPToken == "" || cfg.NodeToken == cfg.OTLPToken || kv["COORDINATOR_ORIGIN"] == "" || kv["OTLP_ORIGIN"] == "" || kv["CREDENTIAL_GENERATION"] == "" || cfg.Settings.Diagnostics.Traces.Enabled && cfg.ReceiverToken == "" || cfg.ReceiverToken == cfg.OTLPToken || cfg.ReceiverToken == cfg.NodeToken {
+	cfg.NodeToken, cfg.OTLPToken = kv["COORDINATOR_TOKEN"], kv["OTLP_TOKEN"]
+	if cfg.NodeToken == "" || cfg.OTLPToken == "" || cfg.NodeToken == cfg.OTLPToken || kv["COORDINATOR_ORIGIN"] == "" || kv["OTLP_ORIGIN"] == "" || kv["CREDENTIAL_GENERATION"] == "" {
 		return bad
 	}
 	cfg.EventsURL = kv["COORDINATOR_ORIGIN"] + "/v1/events"

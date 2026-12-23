@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -46,6 +47,7 @@ var (
 
 type RedactedRecord struct {
 	Kind         string            `json:"kind"`
+	Name         string            `json:"name,omitempty"` // spans only; empty before names were kept
 	At           int64             `json:"at"`
 	DurationMs   float64           `json:"durationMs,omitempty"`
 	Status       string            `json:"status,omitempty"`
@@ -55,6 +57,50 @@ type RedactedRecord struct {
 	SpanID       string            `json:"spanId,omitempty"`
 	ParentSpanID string            `json:"parentSpanId,omitempty"`
 	SpanKind     string            `json:"spanKind,omitempty"`
+}
+
+// Size estimates the memory one record holds: the struct, its map and every
+// string. Queues that wait for a decision are bounded by it.
+func (v RedactedRecord) Size() int {
+	n := 640 + len(v.Name) + len(v.Status) + len(v.TraceID) + len(v.Route) + len(v.SpanID) + len(v.ParentSpanID)
+	if len(v.Attrs) > 8 {
+		n += 512
+	}
+	for _, x := range v.Attrs {
+		n += len(x)
+	}
+	return n
+}
+
+// WorkloadAttr labels a span with the workload that sent it, as logs are. The
+// agent sets it from its own configuration; a sender cannot.
+const WorkloadAttr = "infra.workload"
+
+// CleanSpan rebuilds a span from its approved fields: the route template, the
+// readable name and attributes without credentials, valid identifiers, and a
+// workload only if it is one of the configured ones.
+func CleanSpan(v RedactedRecord, workloads []string) (RedactedRecord, error) {
+	a, route, err := redact.Redact(v.Attrs, v.Route)
+	if err != nil {
+		return RedactedRecord{}, err
+	}
+	if v.DurationMs < 0 || math.IsNaN(v.DurationMs) || math.IsInf(v.DurationMs, 0) {
+		return RedactedRecord{}, invalid
+	}
+	redact.SpanText(a, v.Attrs)
+	if w := v.Attrs[WorkloadAttr]; slices.Contains(workloads, w) {
+		a[WorkloadAttr] = w
+	}
+	r := RedactedRecord{Kind: "span", Name: redact.Text(v.Name, redact.MaxName), At: v.At, DurationMs: v.DurationMs, Route: route, Attrs: a,
+		TraceID: identifier(v.TraceID, 32), SpanID: identifier(v.SpanID, 16), ParentSpanID: identifier(v.ParentSpanID, 16)}
+	if v.Status == "ok" || v.Status == "error" {
+		r.Status = v.Status
+	}
+	switch v.SpanKind {
+	case "server", "client", "producer", "consumer", "internal", "unspecified":
+		r.SpanKind = v.SpanKind
+	}
+	return r, nil
 }
 
 // Dir is the installed private recordings directory, not a config setting.
@@ -103,6 +149,9 @@ func (o Options) clean(v RedactedRecord) (RedactedRecord, error) {
 			return RedactedRecord{}, invalid
 		}
 	}
+	if v.Kind == "span" {
+		return CleanSpan(v, o.Workloads)
+	}
 	a, route, err := redact.Redact(v.Attrs, v.Route)
 	if err != nil {
 		return RedactedRecord{}, err
@@ -112,23 +161,12 @@ func (o Options) clean(v RedactedRecord) (RedactedRecord, error) {
 		r.Status = v.Status
 	}
 	switch v.Kind {
-	case "span", "log":
-		if v.Kind == "log" && a["infra.event"] == "" {
+	case "log":
+		if a["infra.event"] == "" {
 			break
 		}
 		r.TraceID = identifier(v.TraceID, 32)
 		r.SpanID = identifier(v.SpanID, 16)
-		if v.Kind == "span" {
-			if v.DurationMs < 0 || math.IsNaN(v.DurationMs) || math.IsInf(v.DurationMs, 0) {
-				return RedactedRecord{}, invalid
-			}
-			r.DurationMs = v.DurationMs
-			r.ParentSpanID = identifier(v.ParentSpanID, 16)
-			switch v.SpanKind {
-			case "server", "client", "producer", "consumer", "internal", "unspecified":
-				r.SpanKind = v.SpanKind
-			}
-		}
 		return r, nil
 	case "host", "sample":
 	default:
@@ -476,11 +514,8 @@ func (r *Recorder) enqueue(v RedactedRecord, wait bool) error {
 	}
 	b, err := json.Marshal(clean)
 	fits := func() bool { return len(b) <= maxRecord && int64(len(b)+8) <= r.opts.SegmentBytes }
-	if err == nil && !fits() && clean.Attrs["message"] != "" {
-		// Keep the error itself when its escaped text is too large.
-		l := inputs.LogFrom(clean.Attrs)
-		l.Text = inputs.Text{}
-		l.Put(clean.Attrs)
+	// Escaping can multiply the size. Shorten the text, never lose the record.
+	for err == nil && !fits() && shrink(&clean) {
 		b, err = json.Marshal(clean)
 	}
 	if err != nil || !fits() {
@@ -489,6 +524,44 @@ func (r *Recorder) enqueue(v RedactedRecord, wait bool) error {
 	}
 	data, at := frame(b), clean.At
 	return r.submit(func() error { return r.append(data, at) }, wait)
+}
+
+// shrink makes a record smaller by one step: a log loses its text; a span
+// first shortens its statement, then its exception message, then loses every
+// other readable attribute. It reports false when nothing is left to give up.
+func shrink(v *RedactedRecord) bool {
+	if v.Kind == "log" && v.Attrs["message"] != "" {
+		l := inputs.LogFrom(v.Attrs)
+		l.Text = inputs.Text{}
+		l.Put(v.Attrs)
+		return true
+	}
+	if v.Kind != "span" {
+		return false
+	}
+	if x := v.Attrs["db.query.text"]; x != "" {
+		set(v.Attrs, "db.query.text", redact.SQL(x, len(x)/2))
+		return true
+	}
+	if x := v.Attrs["exception.message"]; x != "" {
+		set(v.Attrs, "exception.message", redact.Text(x, len(x)/2))
+		return true
+	}
+	n := len(v.Attrs)
+	maps.DeleteFunc(v.Attrs, func(k, _ string) bool { return redact.IsSpanText(k) })
+	if n == len(v.Attrs) && v.Name != "" {
+		v.Name = ""
+		return true
+	}
+	return n != len(v.Attrs)
+}
+
+func set(attrs map[string]string, k, v string) {
+	if len(v) < 32 {
+		delete(attrs, k)
+	} else {
+		attrs[k] = v
+	}
 }
 
 func (r *Recorder) rotate() error {

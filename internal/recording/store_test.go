@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -153,7 +154,7 @@ func TestHardLimitsAndIsolation(t *testing.T) {
 func TestKilledRequestStillAppears(t *testing.T) {
 	o := options(t)
 	r := open(t, o)
-	v := RedactedRecord{Kind: "log", Route: "/orders/a-secret?user_id=a-secret", At: clock.UnixMilli() - 1, Attrs: map[string]string{"infra.event": "request.start", "infra.request_id": "0123456789abcdef", "http.request.method": "GET", "cookie": "a-secret", "body": "a-secret"}}
+	v := RedactedRecord{Kind: "log", Route: "/orders/48213?user_id=a-secret", At: clock.UnixMilli() - 1, Attrs: map[string]string{"infra.event": "request.start", "infra.request_id": "0123456789abcdef", "http.request.method": "GET", "cookie": "a-secret", "body": "a-secret"}}
 	if !r.Offer(v) {
 		t.Fatal("not accepted")
 	}
@@ -351,4 +352,49 @@ func TestLogTextIsMaskedAgainAndNeverCostsTheError(t *testing.T) {
 		}
 	}
 	assertNoSecret(t, o)
+}
+
+func TestReadableSpansSurviveTheRecording(t *testing.T) {
+	o := options(t)
+	o.MaxBytes, o.SegmentBytes = 64_000, 16_000
+	r := open(t, o)
+	attrs := map[string]string{"http.request.method": "GET", "http.response.status_code": "500", "db.system.name": "postgresql", "db.query.text": `SELECT "a" WHERE "id" > %s`, "server.address": "db.example.com",
+		"url.path": "/orders/7/", "exception.type": "shop.errors.Empty", "exception.message": "no cart for jo@example.com", "code.file.path": "cart/views.py", "code.line.number": "42", "code.function.name": "get"}
+	v := span(clock.UnixMilli() - 10)
+	v.Name, v.Attrs = "GET /orders/{id}", attrs
+	attrs["infra.workload"] = "shop/web"
+	store(t, r, v)
+	old := span(clock.UnixMilli() - 9) // as written before names were kept
+	store(t, r, old)
+	// The largest texts, in characters that JSON writes as six bytes.
+	big := v
+	big.Attrs = maps.Clone(attrs)
+	big.Attrs["db.query.text"], big.Attrs["exception.message"] = "SELECT "+strings.Repeat("<", 900), strings.Repeat(">", 400)
+	store(t, r, big)
+	big.Name, big.Attrs["db.query.text"] = strings.Repeat("&", 200), strings.Repeat("<", 1000)
+	big.Attrs["exception.message"], big.Attrs["celery.task"], big.Attrs["url.path"] = strings.Repeat(">", 500), strings.Repeat("&", 200), "/"+strings.Repeat("&", 499)
+	store(t, r, big)
+	got := inspect(t, o, history())
+	if len(got) != 4 || got[0].Name != v.Name || got[1].Name != "" || got[1].Route != "/orders/{id}" {
+		t.Fatalf("lost spans or names: %+v", got)
+	}
+	for k, want := range attrs {
+		if got[0].Attrs[k] != want {
+			t.Errorf("%s = %q, want %q", k, got[0].Attrs[k], want)
+		}
+	}
+	if a := got[2].Attrs; !strings.HasPrefix(a["db.query.text"], "SELECT <") || len(a["db.query.text"]) >= 907 || a["exception.message"] != strings.Repeat(">", 400) || a["code.line.number"] != "42" {
+		t.Errorf("the statement gives way first: %v", a)
+	}
+	if a := got[3].Attrs; got[3].TraceID != v.TraceID || a["infra.workload"] != "shop/web" || a["db.query.text"] != "" || a["http.response.status_code"] != "500" {
+		t.Errorf("an extreme span keeps its identity: %+v", got[3])
+	}
+	if r.Metrics().Drops != 0 {
+		t.Error("a large span was dropped")
+	}
+	// A workload that is no longer configured is not a label any more.
+	o.Workloads = []string{"shop/other"}
+	if got := inspect(t, o, history()); len(got) != 4 || got[0].Attrs["infra.workload"] != "" || got[0].Name != v.Name {
+		t.Errorf("unconfigured workload kept: %+v", got[0])
+	}
 }
