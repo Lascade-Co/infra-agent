@@ -146,11 +146,11 @@ func (o Options) hostAttrs(v RedactedRecord) (map[string]string, error) {
 		out["gap"] = "true"
 	}
 	if v.Kind == "log" {
-		l := inputs.Log{Source: a["source"], Code: a["code"]}
+		l := inputs.LogFrom(a).Clean()
 		if !l.Valid() {
 			return nil, invalid
 		}
-		out["source"], out["code"] = l.Source, l.Code
+		l.Put(out)
 		switch l.Source {
 		case "gunicorn_logs":
 			for _, w := range o.Workloads {
@@ -475,7 +475,15 @@ func (r *Recorder) enqueue(v RedactedRecord, wait bool) error {
 		return err
 	}
 	b, err := json.Marshal(clean)
-	if err != nil || len(b) > maxRecord || int64(len(b)+8) > r.opts.SegmentBytes {
+	fits := func() bool { return len(b) <= maxRecord && int64(len(b)+8) <= r.opts.SegmentBytes }
+	if err == nil && !fits() && clean.Attrs["message"] != "" {
+		// Keep the error itself when its escaped text is too large.
+		l := inputs.LogFrom(clean.Attrs)
+		l.Text = inputs.Text{}
+		l.Put(clean.Attrs)
+		b, err = json.Marshal(clean)
+	}
+	if err != nil || !fits() {
 		r.drops.Add(1)
 		return invalid
 	}

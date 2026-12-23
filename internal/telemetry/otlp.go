@@ -299,11 +299,12 @@ func (e *Exporter) Traces(ctx context.Context, traces [][]recording.RedactedReco
 
 var severity = map[string]plog.SeverityNumber{"error": plog.SeverityNumberError, "worker_timeout": plog.SeverityNumberError, "daemon_error": plog.SeverityNumberError, "critical": plog.SeverityNumberFatal, "host_oom": plog.SeverityNumberFatal, "kernel_oom": plog.SeverityNumberFatal}
 
-// logRecord accepts only allowlisted host error facts. The body is rebuilt
-// from the closed source and code vocabulary, never from a log line.
+// logRecord accepts only allowlisted host error facts. The body is the masked
+// message, or the closed source and code vocabulary when there is none. Logs
+// has already cleaned the text.
 func (e *Exporter) logRecord(out plog.LogRecord, v recording.RedactedRecord) bool {
 	a := v.Attrs
-	l := inputs.Log{Source: a["source"], Code: a["code"]}
+	l := inputs.LogFrom(a)
 	if v.Kind != "log" || v.At <= 0 || a["infra.event"] != "" || !l.Valid() {
 		return false
 	}
@@ -327,11 +328,17 @@ func (e *Exporter) logRecord(out plog.LogRecord, v recording.RedactedRecord) boo
 	if out.SeverityNumber() == plog.SeverityNumberFatal {
 		out.SetSeverityText("FATAL")
 	}
-	out.Body().SetStr(l.Source + " " + l.Code)
+	out.Body().SetStr(l.Body())
 	out.Attributes().PutStr("infra.source", l.Source)
 	out.Attributes().PutStr("infra.code", l.Code)
+	attrs["exception.type"], attrs["code.file.path"], attrs["code.function.name"] = l.Exception, l.File, l.Function
 	for k, x := range attrs {
-		out.Attributes().PutStr(k, x)
+		if x != "" {
+			out.Attributes().PutStr(k, x)
+		}
+	}
+	if l.Line > 0 {
+		out.Attributes().PutInt("code.line.number", int64(l.Line))
 	}
 	if a["gap"] == "true" {
 		out.Attributes().PutBool("infra.gap", true)
@@ -356,6 +363,11 @@ func (e *Exporter) encodeLogs(logs []recording.RedactedRecord) ([]byte, error) {
 func (e *Exporter) Logs(ctx context.Context, logs []recording.RedactedRecord) error {
 	valid := make([]recording.RedactedRecord, 0, len(logs))
 	for _, v := range logs {
+		// Mask once more here: nothing after this reads the text as untrusted.
+		v.Attrs = maps.Clone(v.Attrs)
+		if v.Attrs != nil {
+			inputs.LogFrom(v.Attrs).Clean().Put(v.Attrs)
+		}
 		if e.logRecord(plog.NewLogRecord(), v) {
 			valid = append(valid, v)
 		} else {

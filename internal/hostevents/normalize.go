@@ -1,5 +1,6 @@
 // Package hostevents separates a fixed, local privileged reader from the
-// unprivileged agent. Only positive-list facts can cross that boundary.
+// unprivileged agent. Only positive-list facts and masked error messages can
+// cross that boundary.
 package hostevents
 
 import (

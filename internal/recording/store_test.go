@@ -320,3 +320,35 @@ func TestBackpressureAndConcurrentClose(t *testing.T) {
 	}
 	checkDisk(t, o, r)
 }
+
+func TestLogTextIsMaskedAgainAndNeverCostsTheError(t *testing.T) {
+	o := options(t)
+	r := open(t, o)
+	at := clock.UnixMilli() - 10
+	put := func(more map[string]string) {
+		attrs := map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "task12"}
+		for k, v := range more {
+			attrs[k] = v
+		}
+		store(t, r, RedactedRecord{Kind: "log", At: at, Status: "error", Attrs: attrs})
+	}
+	put(nil) // as written by v0.1.1
+	put(map[string]string{"message": "ERROR for jo@example.com token=a-secret", "exception": "KeyError", "detail": "'x'", "file": "shop/a.py", "line": "7", "function": "get", "other": "a-secret"})
+	put(map[string]string{"message": "two\nlines a-secret"})
+	// Escaping can multiply the size. The error stays, without its text.
+	put(map[string]string{"message": strings.Repeat("<", 500), "exception": "KeyError", "detail": strings.Repeat("&", 300)})
+	put(map[string]string{"message": "ERROR", "exception": "KeyError", "detail": strings.Repeat("é", 150), "file": "a.py", "line": "x"})
+	got := inspect(t, o, history())
+	if len(got) != 5 {
+		t.Fatalf("%d records", len(got))
+	}
+	if a := got[1].Attrs; a["message"] != "ERROR for … token=…" || a["exception"] != "KeyError" || a["detail"] != "'x'" || a["file"] != "shop/a.py" || a["line"] != "7" || a["function"] != "get" || a["other"] != "" {
+		t.Errorf("lost or unmasked text: %v", a)
+	}
+	for _, i := range []int{0, 2, 3, 4} {
+		if a := got[i].Attrs; a["source"] != "container_logs" || a["code"] != "error" || a["taskId"] != "task12" || a["message"]+a["exception"]+a["detail"]+a["file"]+a["line"] != "" {
+			t.Errorf("record %d: %v", i, a)
+		}
+	}
+	assertNoSecret(t, o)
+}
