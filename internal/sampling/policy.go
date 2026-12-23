@@ -327,6 +327,12 @@ func (s Span) response() (class int, failed bool) {
 	if n, err := strconv.Atoi(s.HTTPStatus); err == nil && n >= 100 && n <= 599 {
 		class = n / 100
 	}
+	// Another site answering "not found" is a result, not a failure, though
+	// OpenTelemetry marks the call as an error. A lookup-heavy application
+	// would otherwise export most of its healthy requests.
+	if s.SpanKind == "client" && s.HTTPStatus == "404" {
+		return class, false
+	}
 	return class, s.Status == "error" || class == 5
 }
 

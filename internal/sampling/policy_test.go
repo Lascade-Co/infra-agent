@@ -35,6 +35,24 @@ func TestShouldExport(t *testing.T) {
 	}
 }
 
+func TestNotFoundFromAnotherSiteIsAnAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		kind, http string
+		want       bool
+	}{
+		{"client", "404", false}, // OpenTelemetry marks it as an error; for a lookup it is a normal result.
+		{"client", "401", true}, {"client", "403", true}, {"client", "429", true}, {"client", "500", true}, {"client", "", true},
+		{"server", "404", true}, // The application itself reported an error, whatever it answered.
+	} {
+		s := Span{TraceID: fmt.Sprintf("%032x", 1), SpanID: fmt.Sprintf("%016x", 1), SpanKind: tc.kind, Status: "error", HTTPStatus: tc.http, DurationMs: 1}
+		var trace TraceSummary
+		trace.Include(s)
+		if trace.Error != tc.want {
+			t.Errorf("%s %q: error %v, want %v", tc.kind, tc.http, trace.Error, tc.want)
+		}
+	}
+}
+
 func server(i int, route string) Span {
 	return Span{TraceID: fmt.Sprintf("%032x", i), SpanID: fmt.Sprintf("%016x", i),
 		SpanKind: "server", Route: route, Status: "ok", HTTPStatus: "200", DurationMs: 2.5}

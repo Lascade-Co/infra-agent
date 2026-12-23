@@ -70,12 +70,31 @@ func (d docker) events(ctx context.Context, since time.Time) (io.ReadCloser, err
 type metadata struct {
 	ID, Image string
 	Created   time.Time
-	Config    struct{ Labels map[string]string }
-	State     struct {
+	Config    struct {
+		Labels      map[string]string
+		Healthcheck *struct{ Retries int }
+	}
+	State struct {
 		Running, OOMKilled bool
-		Health             *struct{ Status string }
+		Health             *struct {
+			Status        string
+			FailingStreak int
+		}
 	}
 	Mounts []inputs.Mount
+}
+
+// failedChecks reports that a container's own checks found it unhealthy.
+// Docker calls every stopped container with a health check unhealthy, so the
+// status alone says nothing once it has stopped: a deploy would look like a
+// crash. The count of consecutive failed checks is kept.
+func (m metadata) failedChecks() bool {
+	retries := 3 // Docker's default
+	if c := m.Config.Healthcheck; c != nil && c.Retries > 0 {
+		retries = c.Retries
+	}
+	h := m.State.Health
+	return h != nil && h.Status == "unhealthy" && h.FailingStreak >= retries
 }
 
 func (d docker) inspect(ctx context.Context, id string) (metadata, error) {
