@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -79,6 +80,11 @@ type metadata struct {
 		Health             *struct {
 			Status        string
 			FailingStreak int
+			Log           []struct {
+				End      time.Time
+				ExitCode int
+				Output   string
+			}
 		}
 	}
 	Mounts []inputs.Mount
@@ -95,6 +101,30 @@ func (m metadata) failedChecks() bool {
 	}
 	h := m.State.Health
 	return h != nil && h.Status == "unhealthy" && h.FailingStreak >= retries
+}
+
+// lastFailure is what the latest failed check printed and when it ended. Docker
+// also cancels the check that is running when it stops the container, and that
+// one prints nothing. An unusable time falls back to the death itself.
+func (m metadata) lastFailure(death, now int64) (inputs.Log, bool) {
+	if !m.failedChecks() {
+		return inputs.Log{}, false
+	}
+	last := -1
+	for i, c := range m.State.Health.Log {
+		if c.ExitCode != 0 && (last < 0 || strings.TrimSpace(c.Output) != "") {
+			last = i
+		}
+	}
+	if last < 0 {
+		return inputs.Log{}, false
+	}
+	c := m.State.Health.Log[last]
+	at := c.End.UnixMilli()
+	if at < m.Created.UnixMilli() || at > now || now-at > history.Milliseconds()/2 {
+		at = death
+	}
+	return inputs.FailedCheck(at, c.Output), true
 }
 
 func (d docker) inspect(ctx context.Context, id string) (metadata, error) {

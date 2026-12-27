@@ -35,6 +35,8 @@ func (l Log) Valid() bool {
 	switch l.Source {
 	case "container_logs", "gunicorn_logs":
 		return l.Code == "error" || l.Code == "worker_timeout" || l.Code == "critical"
+	case "health_check":
+		return l.Code == "check_failed"
 	case "kernel":
 		return l.Code == "host_oom" || l.Code == "kernel_oom"
 	case "docker":
@@ -51,6 +53,8 @@ type Tail struct {
 	skip    bool
 	partial [2]bool // the previous stderr or stdout row was not a whole line
 	pending *pending
+	format  format
+	recent  map[uint64]int64 // hashes of a database's latest errors
 }
 
 // Flush gives up waiting for a traceback, before the reader is discarded.
@@ -122,7 +126,7 @@ func (fs Files) poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 	gap := !os.SameFile(t.info, info) || info.Size() < t.offset
 	if gap {
 		logs = t.flush()
-		*t = Tail{info: info}
+		*t = Tail{info: info, format: t.format, recent: t.recent}
 	}
 	t.info = info
 	if info.Size()-t.offset > readBudget {
@@ -187,14 +191,9 @@ func (fs Files) poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 			whole = !*partial
 			*partial = !strings.HasSuffix(msg, "\n")
 		}
-		code := ""
-		switch {
-		case strings.Contains(msg, "[CRITICAL] WORKER TIMEOUT"):
-			code = "worker_timeout"
-		case strings.Contains(msg, "[CRITICAL]"):
-			code = "critical"
-		case strings.Contains(msg, "[ERROR]"), strings.HasPrefix(msg, "ERROR "):
-			code = "error"
+		code, text, service := applicationError(msg), msg, false
+		if mount == nil {
+			code, text, service = t.classify(msg, whole)
 		}
 		if p := t.pending; p != nil && p.stream == stream && whole {
 			if p.follow(msg, code != "") {
@@ -210,8 +209,16 @@ func (fs Files) poll(t *Tail, id string, task Task, mount *Mount, now time.Time)
 			gap = true
 			continue
 		}
+		p := newPending(at.UnixMilli(), source, code, stream, text, whole)
+		if service {
+			same, over := t.repeat(p.log.Message, p.log.At)
+			gap = gap || over
+			if same || over {
+				continue
+			}
+		}
 		seen++
-		t.pending = newPending(at.UnixMilli(), source, code, stream, msg, whole)
+		t.pending = p
 	}
 	return logs, gap
 }

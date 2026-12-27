@@ -99,7 +99,7 @@ func (f Frame) valid(cfg *config.RuntimeConfig) bool {
 			return f.Evidence == nil
 		case "kernel":
 			return l.Code == "host_oom" || f.Evidence != nil
-		case "container_logs":
+		case "container_logs", "health_check":
 			return f.Evidence != nil && d.ContainerLogs
 		}
 		return false
@@ -320,6 +320,7 @@ func (o *observer) enrich(ctx context.Context, e *HostEvent) error {
 		return nil
 	}
 	t := o.tasks[e.id]
+	var check *inputs.Log
 	m, err := o.api.inspect(ctx, e.id)
 	if err == nil {
 		selected := o.selected(m)
@@ -334,6 +335,9 @@ func (o *observer) enrich(ctx context.Context, e *HostEvent) error {
 		}
 		e.OOM = m.State.OOMKilled
 		e.unhealthy = m.failedChecks()
+		if l, ok := m.lastFailure(e.At, o.cfg.Now().UnixMilli()); ok && e.action == "die" && o.cfg.Settings.Diagnostics.ContainerLogs {
+			check = &l
+		}
 		e.unconfirmed = !m.State.Running || m.State.Health != nil && m.State.Health.Status != "healthy"
 		if m.State.Running && e.action != "die" && o.tasks[e.id] == nil {
 			o.track(e.id, t)
@@ -362,6 +366,12 @@ func (o *observer) enrich(ctx context.Context, e *HostEvent) error {
 	}
 	if current := o.tasks[e.id]; current != nil {
 		if err := o.finishLogs(current, e.id, now); err != nil {
+			return err
+		}
+	}
+	if check != nil {
+		// Killed by its health check, a process often logs nothing itself.
+		if err := writeFrame(o.out, o.cfg, Frame{At: check.At, Log: check, Evidence: e.evidence}); err != nil {
 			return err
 		}
 	}

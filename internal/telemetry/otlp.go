@@ -340,7 +340,7 @@ func (e *Exporter) Traces(ctx context.Context, traces [][]recording.RedactedReco
 		func(t []recording.RedactedRecord) int { return len(t) }, e.encodeTraces)
 }
 
-var severity = map[string]plog.SeverityNumber{"error": plog.SeverityNumberError, "worker_timeout": plog.SeverityNumberError, "daemon_error": plog.SeverityNumberError, "critical": plog.SeverityNumberFatal, "host_oom": plog.SeverityNumberFatal, "kernel_oom": plog.SeverityNumberFatal}
+var severity = map[string]plog.SeverityNumber{"error": plog.SeverityNumberError, "worker_timeout": plog.SeverityNumberError, "daemon_error": plog.SeverityNumberError, "check_failed": plog.SeverityNumberError, "critical": plog.SeverityNumberFatal, "host_oom": plog.SeverityNumberFatal, "kernel_oom": plog.SeverityNumberFatal}
 
 // logRecord accepts only allowlisted host error facts. The body is the masked
 // message, or the closed source and code vocabulary when there is none. Logs
