@@ -29,7 +29,7 @@ type Text struct {
 func (l Log) Clean() Log {
 	t := l.Text
 	l.Text = Text{}
-	if l.Source != "container_logs" && l.Source != "gunicorn_logs" || t == (Text{}) {
+	if l.Source != "container_logs" && l.Source != "gunicorn_logs" && l.Source != "health_check" || t == (Text{}) {
 		return l
 	}
 	for _, f := range []struct {
@@ -79,6 +79,19 @@ func (l Log) Body() string {
 		}
 	}
 	return b.String()
+}
+
+// FailedCheck explains why Docker found a container unhealthy: what its last
+// failed check printed. A traceback is reduced to its final line, because the
+// rest quotes source code.
+func FailedCheck(at int64, output string) Log {
+	if strings.Contains(output, tracebackStart) {
+		lines := strings.Split(strings.TrimSpace(output), "\n")
+		output = lines[len(lines)-1]
+	}
+	l := Log{At: at, Source: "health_check", Code: "check_failed"}
+	l.Message = redact.Message(colour.ReplaceAllString(output, ""), maxText)
+	return l.Clean()
 }
 
 // LogFrom and Put are the record form of a log, shared by the recording and

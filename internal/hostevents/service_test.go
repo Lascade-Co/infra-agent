@@ -680,3 +680,46 @@ func TestWaitingErrorsOutliveTheirReader(t *testing.T) {
 		})
 	}
 }
+
+// Docker kills a process that fails its health check, so the process may log
+// nothing. The last failed check is the explanation.
+func TestFailedCheckExplainsAnUnhealthyDeath(t *testing.T) {
+	failed := func(end time.Time, code int, output string) string {
+		b, _ := json.Marshal(map[string]any{"End": end, "ExitCode": code, "Output": output})
+		return string(b)
+	}
+	checks := `[` + failed(when.Add(-3*time.Minute), 1, "older") + `,` + failed(when.Add(-20*time.Second), -1, "Health check exceeded timeout (30s) for jo@example.com") + `]`
+	for _, tc := range []struct{ name, health, want string }{
+		{"unhealthy", `{"Status":"unhealthy","FailingStreak":3,"Log":` + checks + `}`, "Health check exceeded timeout (30s) for …"},
+		{"cancelled by the stop", `{"Status":"unhealthy","FailingStreak":4,"Log":` + strings.TrimSuffix(checks, "]") + `,` + failed(when, 137, "") + `]}`, "Health check exceeded timeout (30s) for …"},
+		{"no output", `{"Status":"unhealthy","FailingStreak":3,"Log":[` + failed(when, 1, "") + `]}`, "health_check check_failed"},
+		{"old check", `{"Status":"unhealthy","FailingStreak":3,"Log":[` + failed(when.Add(-time.Hour), 1, "gone") + `]}`, "gone"},
+		{"stopped by a deploy", `{"Status":"unhealthy","FailingStreak":1,"Log":` + checks + `}`, ""},
+		{"no checks kept", `{"Status":"unhealthy","FailingStreak":3}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			o := offlineObserver(t, &out)
+			doc := `{"Id":"` + cid + `","State":{"Running":false,"Health":` + tc.health + `},"Config":{"Healthcheck":{"Retries":3},"Labels":{"com.docker.stack.namespace":"shop","com.docker.swarm.service.name":"shop_web","com.docker.swarm.task.id":"task1","com.docker.swarm.task.name":"shop_web.1.task1"}}}`
+			o.api = engine(transport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(doc))}, nil
+			}))
+			e, _, err := NormalizeDockerEvent([]byte(raw("die", "task1", when)), approved)
+			if err != nil || o.enrich(t.Context(), e) != nil {
+				t.Fatal("death not read")
+			}
+			var got []string
+			for _, f := range frames(t, o, &out) {
+				if f.Log != nil && f.Log.Source == "health_check" {
+					if f.Evidence == nil || f.Evidence.TaskID != "task1" || f.Log.Valid() != true {
+						t.Fatalf("not tied to its task: %+v", f)
+					}
+					got = append(got, f.Log.Body())
+				}
+			}
+			if strings.Join(got, "\n") != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

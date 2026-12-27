@@ -5,7 +5,7 @@
 ## Trust boundary
 
 - Install `/etc/infra-agent/config.yaml` under root control. The helper revalidates its version, schema and hash without opening `credentials.env`. Its unit masks credentials and the main agent's private state. It has no Collector listener, IP network, deployment input, arbitrary command, path, socket or destination option.
-- Docker access is root-equivalent. The root helper uses only `GET /events?since=…` and `GET /containers/<64 lowercase hex>/json` on `/run/docker.sock`. No proxy, redirects, CLI or writes. Inspect responses are capped at 256 KiB. Docker returns more than requested; the typed projection ignores environment, arguments, health logs and unrelated fields. Never mount the engine socket in a container.
+- Docker access is root-equivalent. The root helper uses only `GET /events?since=…` and `GET /containers/<64 lowercase hex>/json` on `/run/docker.sock`. No proxy, redirects, CLI or writes. Inspect responses are capped at 256 KiB. Docker returns more than requested; the typed projection ignores environment, arguments and unrelated fields. Health check output is read only when a task dies unhealthy (see [Failed health checks](#failed-health-checks)). Never mount the engine socket in a container.
 - The helper owns `/run/infra-agent-docker-events` (`root:infra-agent`, 0750) and `events.sock` (0660). It writes bounded NDJSON to one reader and never reads from that connection. The unprivileged agent rejects unknown fields, mismatched hashes, stale frames, invalid values and unapproved workloads. It can reconnect without stopping the Collector. The durable cursor is `/var/lib/infra-agent-docker-events/cursor.json` (0600, separate root-only state directory); preserve it across upgrades.
 - Verify unit protections, socket ownership and denial of Docker and credential access in an isolated Linux pilot **before** enabling collection. The 64 MiB helper cap, 32 MiB Go target and 25% CPU quota are pilot limits, separate from the main unit.
 
@@ -23,7 +23,7 @@ Traces do not pass through the helper. [replay.md](replay.md#data-path) describe
 
 ## Error messages
 
-A line is an error when it contains `[ERROR]` or `[CRITICAL]`, or starts with `ERROR `. Everything else, including warnings, stays in the container. An error sends **text from the application's log** to the installed OneUptime destination and to the local recording:
+A line is an error when it contains `[ERROR]` or `[CRITICAL]`, or starts with `ERROR `, or is an error in the format of [Celery, PostgreSQL or Redis](#celery-postgresql-and-redis). Everything else, including warnings, stays in the container. An error sends **text from the application's log** to the installed OneUptime destination and to the local recording:
 
 - the message, at most 500 bytes, without its leading timestamp and process ID;
 - when a Python traceback follows, the type of the final exception, its message (at most 300 bytes), and the file, line and function of the last application frame. Frames in `site-packages`, `dist-packages` or the standard library are used only when there is no other. Paths lose their `/home/<user>/`, `/app/`, `/code/` or library prefix. The rest of the traceback, including source lines, is discarded.
@@ -43,6 +43,24 @@ HTTP status codes, exception types, logger names, module paths, short numbers, e
 The root helper masks before the text leaves its process. The unprivileged agent does not trust it: length, encoding, control characters and the shape of every field are checked and the text is masked again on arrival, before recording and before export. If any check fails, the error is still sent with only its source and code. Kernel and Docker daemon facts never carry text. The rest of a line that Docker split (over 16 KiB) is sent without text, because it can start inside a secret.
 
 Docker writes each traceback line as its own row, and a traceback can span two polls. Each reader therefore holds at most one error: its masked text and two frame locations, never the traceback. The error is sent when its traceback ends, another record or error starts, or the file is truncated, rotated or removed; after the file has been quiet for two seconds; or at the latest at the end of the next poll, about ten seconds later. It keeps its original time. Chained exceptions report the last one. Another output stream of the same container does not end a traceback. The error that waits counts towards the 16 of the poll that read it.
+
+### Celery, PostgreSQL and Redis
+
+These write their own formats, recognised by the whole prefix of a line. Nothing is configured: the workload only has to be selected.
+
+| Format | An error is | Left out |
+|---|---|---|
+| Celery, `[time: LEVEL/process]` | `ERROR` and `CRITICAL`, with the traceback that follows | other levels, and the task arguments Celery prints after an unknown task |
+| PostgreSQL, default `log_line_prefix` | `ERROR`, `FATAL` and `PANIC`; at `LOG` level, a server process killed by a signal and a failed archive command | startup, shutdown and administrator terminations, cancelled autovacuum, and every `DETAIL`, `CONTEXT`, `QUERY`, `HINT` and `STATEMENT` line |
+| Redis, `pid:role time #` | `#` lines that say something failed or crashed | the banner, `WARNING` advice, other levels, and the rest of a crash report |
+
+The first PostgreSQL or Redis line settles what a container runs, also after a rotation. From then on no other line of it counts, because the lines around an error hold SQL statements, rows and client arguments. In a PostgreSQL error, quoted text is hidden unless a schema word such as `relation` or `constraint` introduces it.
+
+A database repeats itself, and shares the host's export allowance with the applications. Each container's identical errors are sent once a minute, and at most 16 different ones; more is a gap.
+
+### Failed health checks
+
+A process that is killed because its health check failed often logs nothing. When a selected task dies unhealthy and `container_logs` is on, the output of its last failed check is sent as one `health_check` record, masked and cut like any message; of a traceback, only the final line. It never raises or changes a signal.
 
 ## Bounded degradation
 
