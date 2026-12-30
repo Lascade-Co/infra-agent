@@ -324,6 +324,7 @@ func TestBackpressureAndConcurrentClose(t *testing.T) {
 
 func TestLogTextIsMaskedAgainAndNeverCostsTheError(t *testing.T) {
 	o := options(t)
+	o.MaxBytes, o.SegmentBytes = 64_000, 16_000
 	r := open(t, o)
 	at := clock.UnixMilli() - 10
 	put := func(more map[string]string) {
@@ -339,8 +340,12 @@ func TestLogTextIsMaskedAgainAndNeverCostsTheError(t *testing.T) {
 	// Escaping can multiply the size. The error stays, without its text.
 	put(map[string]string{"message": strings.Repeat("<", 500), "exception": "KeyError", "detail": strings.Repeat("&", 300)})
 	put(map[string]string{"message": "ERROR", "exception": "KeyError", "detail": strings.Repeat("é", 150), "file": "a.py", "line": "x"})
+	trace := "Traceback (most recent call last):\n  File \"shop/a.py\", line 7, in get\nKeyError: 'x'"
+	put(map[string]string{"message": "ERROR", "exception": "KeyError", "trace": trace})
+	// A call path too long for a record goes first; the rest stays.
+	put(map[string]string{"message": "ERROR", "exception": "KeyError", "trace": strings.Replace(trace, "\n  File", strings.Repeat("\n  File \"shop/a.py\", line 7, in get", 100)+"\n  File", 1)})
 	got := inspect(t, o, history())
-	if len(got) != 5 {
+	if len(got) != 7 {
 		t.Fatalf("%d records", len(got))
 	}
 	if a := got[1].Attrs; a["message"] != "ERROR for … token=…" || a["exception"] != "KeyError" || a["detail"] != "'x'" || a["file"] != "shop/a.py" || a["line"] != "7" || a["function"] != "get" || a["other"] != "" {
@@ -349,6 +354,11 @@ func TestLogTextIsMaskedAgainAndNeverCostsTheError(t *testing.T) {
 	for _, i := range []int{0, 2, 3, 4} {
 		if a := got[i].Attrs; a["source"] != "container_logs" || a["code"] != "error" || a["taskId"] != "task12" || a["message"]+a["exception"]+a["detail"]+a["file"]+a["line"] != "" {
 			t.Errorf("record %d: %v", i, a)
+		}
+	}
+	for i, want := range []string{trace, ""} {
+		if a := got[5+i].Attrs; a["message"] != "ERROR" || a["exception"] != "KeyError" || a["trace"] != want {
+			t.Errorf("call path %d: %v", i, a)
 		}
 	}
 	assertNoSecret(t, o)

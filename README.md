@@ -56,8 +56,9 @@ Health-check routes are discarded. Senders must set `service.name` to the canoni
 `config.yaml`; other resources and anything carrying replay markers are dropped and counted.
 
 Errors in selected container logs and Gunicorn error logs are the exception: their message is sent,
-with the final exception and its location. It is masked in the root helper, checked and masked again by
-the agent, cut to about 500 bytes, and only for lines already classified as errors. Masking emails,
+with the final exception, its location and the calls that led to it, never a source line. It is masked in
+the root helper, checked and masked again by the agent, cut to about 500 bytes (the call path to 8 KiB),
+and only for lines already classified as errors. Masking emails,
 addresses, tokens, secrets, query strings and user identifiers is **best effort**: applications must not
 log what may never leave the node. See [docs/inputs.md](docs/inputs.md#error-messages).
 

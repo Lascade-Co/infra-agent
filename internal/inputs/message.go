@@ -22,6 +22,7 @@ type Text struct {
 	File      string `json:"file,omitempty"`
 	Line      int    `json:"line,omitempty"`
 	Function  string `json:"function,omitempty"`
+	Trace     string `json:"trace,omitempty"` // the call path, one call per line
 }
 
 // Clean trusts nothing it is given. One invalid field discards the whole text
@@ -40,15 +41,18 @@ func (l Log) Clean() Log {
 		if *f.s == "" {
 			continue
 		}
-		if !redact.IsMessage(*f.s, f.limit) {
-			return l
-		}
-		*f.s = redact.Message(*f.s, f.limit)
-		if *f.s == "" || f.shape != nil && !f.shape(*f.s) {
+		var ok bool
+		if *f.s, ok = cleanText(*f.s, f.limit, f.shape); !ok {
 			return l
 		}
 	}
-	if t.Message == "" || t.Exception == "" && t.Detail != "" || t.File == "" && (t.Line != 0 || t.Function != "") || t.File != "" && (t.Line < 1 || t.Line > redact.MaxLine) {
+	if t.Trace != "" {
+		var ok bool
+		if t.Trace, ok = cleanTrace(t.Trace); !ok {
+			return l
+		}
+	}
+	if t.Message == "" || t.Exception == "" && t.Detail+t.Trace != "" || t.File == "" && (t.Line != 0 || t.Function != "") || t.File != "" && (t.Line < 1 || t.Line > redact.MaxLine) {
 		return l
 	}
 	l.Text = t
@@ -100,13 +104,13 @@ func LogFrom(attrs map[string]string) Log {
 	line, _ := strconv.Atoi(attrs["line"])
 	return Log{Source: attrs["source"], Code: attrs["code"], Text: Text{
 		Message: attrs["message"], Exception: attrs["exception"], Detail: attrs["detail"],
-		File: attrs["file"], Line: line, Function: attrs["function"],
+		File: attrs["file"], Line: line, Function: attrs["function"], Trace: attrs["trace"],
 	}}
 }
 
 func (l Log) Put(attrs map[string]string) {
 	attrs["source"], attrs["code"] = l.Source, l.Code
-	for k, v := range map[string]string{"message": l.Message, "exception": l.Exception, "detail": l.Detail, "file": l.File, "function": l.Function} {
+	for k, v := range map[string]string{"message": l.Message, "exception": l.Exception, "detail": l.Detail, "file": l.File, "function": l.Function, "trace": l.Trace} {
 		if v != "" {
 			attrs[k] = v
 		} else {
@@ -128,7 +132,7 @@ var (
 	raised = regexp.MustCompile(`^([A-Za-z_][\w.]*)(?:: ?(.*))?$`)
 	colour = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
-	library = regexp.MustCompile(`^.*/(?:site-packages|dist-packages|lib(?:64)?/python\d[\d.]*|python\d+\.zip)/`)
+	library = regexp.MustCompile(`^.*/(site-packages|dist-packages|lib(?:64)?/python\d[\d.]*|python\d+\.zip)/`)
 	root    = regexp.MustCompile(`^/(?:(?:home|Users)/[^/]+|root|usr/src/app|app|code)/`)
 )
 
@@ -156,12 +160,15 @@ type location struct {
 }
 
 // pending is the one error whose traceback may still arrive. It holds masked
-// text and the location of two frames, never the traceback or a source line.
+// text, a bounded call path and the location of two frames, never a source line.
 type pending struct {
 	log       Log
 	stream    string
 	stage     stage
 	app, last location
+	calls     traceback
+	causes    []traceback // earlier exceptions of a chain
+	skipped   int         // causes over the limit
 	unknown   int
 	held      bool // it already waited for one poll
 }
@@ -187,7 +194,13 @@ func (p *pending) follow(line string, isError bool) bool {
 		if p.stage == finished {
 			return false
 		}
-		p.stage, p.app, p.last = tracing, location{}, location{}
+		if p.stage == chained && len(p.causes) < maxCauses {
+			p.calls.fit(maxCause)
+			p.causes = append(p.causes, p.calls)
+		} else if p.stage == chained {
+			p.skipped++
+		}
+		p.stage, p.app, p.last, p.calls = tracing, location{}, location{}, traceback{}
 		return true
 	}
 	if p.stage == logged {
@@ -200,6 +213,11 @@ func (p *pending) follow(line string, isError bool) bool {
 			if !library.MatchString(m[1]) && m[1][0] != '<' {
 				p.app = p.last
 			}
+			if s := call(m[1], m[2], m[3]); s != "" && p.last.line > 0 {
+				p.calls.add(s, maxFrames)
+			}
+		} else if len(p.calls.calls) > 0 && repeated.MatchString(line) {
+			p.calls.add(line, maxFrames)
 		}
 		return true
 	}
@@ -212,20 +230,28 @@ func (p *pending) follow(line string, isError bool) bool {
 			p.stage = finished
 			return true
 		}
-	} else if strings.HasPrefix(line, handling) || strings.HasPrefix(line, cause) {
-		p.stage = chained
+	} else if strings.HasPrefix(line, handling) {
+		p.stage, p.calls.link = chained, handled
+		return true
+	} else if strings.HasPrefix(line, cause) {
+		p.stage, p.calls.link = chained, caused
 		return true
 	}
 	p.unknown++
 	return p.unknown <= maxUnknown
 }
 
-// raise replaces the exception and its location together, so a chain reports
-// its last complete member.
+// raise replaces the exception, its location and the call path together, so a
+// chain reports its last complete member.
 func (p *pending) raise(name, detail string) {
-	p.log.Exception, p.log.Detail = "", ""
+	p.log.Exception, p.log.Detail, p.log.Trace = "", "", ""
 	if redact.Message(name, redact.MaxType) == name {
 		p.log.Exception, p.log.Detail = strings.Clone(name), redact.Message(detail, maxDetail)
+		p.calls.raised = p.log.Exception
+		if p.log.Detail != "" {
+			p.calls.raised += ": " + p.log.Detail
+		}
+		p.log.Trace = callPath(p.causes, p.skipped, p.calls)
 	}
 	p.locate()
 }
@@ -238,12 +264,8 @@ func (p *pending) locate() {
 		at = p.last
 	}
 	p.log.File, p.log.Line, p.log.Function = "", 0, ""
-	file := redact.Message(root.ReplaceAllString(library.ReplaceAllString(at.file, ""), ""), 4*redact.MaxFile)
-	if n := len(file) - redact.MaxFile + len(redact.Hidden); len(file) > redact.MaxFile {
-		// The end of a path names the module.
-		file = redact.Message(redact.Hidden+strings.ToValidUTF8(file[n:], ""), redact.MaxFile)
-	}
-	if at.line < 1 || !redact.IsFilePath(file) {
+	file, ok := maskedPath(at.file, redact.MaxFile)
+	if at.line < 1 || !ok {
 		return
 	}
 	p.log.File, p.log.Line = file, at.line

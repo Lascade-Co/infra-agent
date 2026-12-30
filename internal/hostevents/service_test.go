@@ -589,14 +589,15 @@ func TestLogTextIsNotTrusted(t *testing.T) {
 		}
 		return *got[0].Log
 	}
-	good := inputs.Text{Message: "[ERROR] <a> & 'b' …", Exception: "KeyError", Detail: "'x'", File: "a.py", Line: 1, Function: "<module>"}
+	good := inputs.Text{Message: "[ERROR] <a> & 'b' …", Exception: "KeyError", Detail: "'x'", File: "a.py", Line: 1, Function: "<module>",
+		Trace: "Traceback (most recent call last):\n  File \"a.py\", line 1, in <module>\nKeyError: 'x'"}
 	if got := send(good); got.Text != good {
 		t.Fatalf("changed: %+v", got)
 	}
 	if got := send(inputs.Text{Message: "mail jo@example.com", Exception: "KeyError"}); got.Message != "mail …" || got.Exception != "KeyError" {
 		t.Fatalf("not masked again: %+v", got)
 	}
-	for _, bad := range []inputs.Text{{Message: strings.Repeat("x", 501)}, {Message: "a\nb"}, {Message: "ok", Exception: "a b"}, {Exception: "KeyError"}} {
+	for _, bad := range []inputs.Text{{Message: strings.Repeat("x", 501)}, {Message: "a\nb"}, {Message: "ok", Exception: "a b"}, {Message: "ok", Exception: "KeyError", Trace: "a = b"}, {Exception: "KeyError"}} {
 		if got := send(bad); got.Text != (inputs.Text{}) {
 			t.Errorf("accepted %+v", got)
 		}

@@ -84,8 +84,8 @@ bridge, for example `http://172.18.0.1:4318`.
   host helper pins `task_loss` for five minutes before and two after the loss. Pins are queued (64)
   and applied off the receiver and heartbeat paths, persist across restarts, cover at most seven
   minutes, and expire one hour after onset. Retries never extend them.
-- Error records include the same masked message, exception and location that are exported. If they do
-  not fit in a 4 KiB record, the error is kept without its text. Recordings from versions without
+- Error records include the same masked message, exception, location and call path that are exported. If
+  they do not fit in a 4 KiB record, the call path goes first, then the rest of the text; the error stays. Recordings from versions without
   messages stay readable.
 - If the directory is unavailable the agent keeps running; `local_recording` is simply not reported
   and each unrecorded record is counted as a drop.
@@ -126,7 +126,8 @@ carry only `service.name` (the installed service) and `host.name` (the installed
   effort; [inputs.md](inputs.md#error-messages) lists what is sent and masked. Without a usable
   message, and for `kernel` and `docker`, the body is `"<source> <code>"`. Attributes are source,
   code, approved workload and task, or stack, a gap flag, and when known `exception.type`,
-  `code.file.path`, `code.line.number` and `code.function.name`.
+  `exception.message`, `exception.stacktrace` (the call path in the form of a Python traceback, without
+  source lines), `code.file.path`, `code.line.number` and `code.function.name`.
   Request lifecycle logs stay local.
 - **Metrics:** per-route delta counters each minute, counted from every server span before sampling
   and once per request (child spans are not ingress): `infra.http.requests`, `infra.http.errors`,

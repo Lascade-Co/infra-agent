@@ -145,7 +145,11 @@ func (o Options) clean(v RedactedRecord) (RedactedRecord, error) {
 		return RedactedRecord{}, invalid
 	}
 	for k, x := range v.Attrs {
-		if len(k) > 128 || len(x) > 2048 {
+		limit := 2048
+		if v.Kind == "log" && k == "trace" {
+			limit = inputs.MaxTrace
+		}
+		if len(k) > 128 || len(x) > limit {
 			return RedactedRecord{}, invalid
 		}
 	}
@@ -526,13 +530,17 @@ func (r *Recorder) enqueue(v RedactedRecord, wait bool) error {
 	return r.submit(func() error { return r.append(data, at) }, wait)
 }
 
-// shrink makes a record smaller by one step: a log loses its text; a span
-// first shortens its statement, then its exception message, then loses every
-// other readable attribute. It reports false when nothing is left to give up.
+// shrink makes a record smaller by one step: a log loses its call path, then
+// its text; a span first shortens its statement, then its exception message,
+// then loses every other readable attribute. It reports false when nothing is left to give up.
 func shrink(v *RedactedRecord) bool {
 	if v.Kind == "log" && v.Attrs["message"] != "" {
 		l := inputs.LogFrom(v.Attrs)
-		l.Text = inputs.Text{}
+		if l.Trace != "" {
+			l.Trace = ""
+		} else {
+			l.Text = inputs.Text{}
+		}
 		l.Put(v.Attrs)
 		return true
 	}
