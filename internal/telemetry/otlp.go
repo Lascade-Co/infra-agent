@@ -374,7 +374,8 @@ func (e *Exporter) logRecord(out plog.LogRecord, v recording.RedactedRecord) boo
 	out.Body().SetStr(l.Body())
 	out.Attributes().PutStr("infra.source", l.Source)
 	out.Attributes().PutStr("infra.code", l.Code)
-	attrs["exception.type"], attrs["code.file.path"], attrs["code.function.name"] = l.Exception, l.File, l.Function
+	attrs["exception.type"], attrs["exception.message"], attrs["exception.stacktrace"] = l.Exception, l.Detail, l.Trace
+	attrs["code.file.path"], attrs["code.function.name"] = l.File, l.Function
 	for k, x := range attrs {
 		if x != "" {
 			out.Attributes().PutStr(k, x)

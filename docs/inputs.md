@@ -26,7 +26,10 @@ Traces do not pass through the helper. [replay.md](replay.md#data-path) describe
 A line is an error when it contains `[ERROR]` or `[CRITICAL]`, or starts with `ERROR `, or is an error in the format of [Celery, PostgreSQL or Redis](#celery-postgresql-and-redis). Everything else, including warnings, stays in the container. An error sends **text from the application's log** to the installed OneUptime destination and to the local recording:
 
 - the message, at most 500 bytes, without its leading timestamp and process ID;
-- when a Python traceback follows, the type of the final exception, its message (at most 300 bytes), and the file, line and function of the last application frame. Frames in `site-packages`, `dist-packages` or the standard library are used only when there is no other. Paths lose their `/home/<user>/`, `/app/`, `/code/` or library prefix. The rest of the traceback, including source lines, is discarded.
+- when a Python traceback follows, the type of the final exception, its message (at most 300 bytes), and the file, line and function of the last application frame. Frames in `site-packages`, `dist-packages` or the standard library are used only when there is no other. Paths lose their `/home/<user>/`, `/app/`, `/code/` or library prefix;
+- the **call path** of that traceback: the file, line and function of each call, and the exceptions it was chained from, each with its message (at most 300 bytes). Source lines, the rest of a message that spans lines and frames without a file, such as `<frozen importlib._bootstrap>`, are discarded. Here a library keeps `/site-packages/`, `/dist-packages/` or `/lib/python3.x/` in front, so that a reader can tell its calls from the application's.
+
+A call path is at most 8 KiB. When the calls of an exception do not fit, the first five and the innermost ones stay, and one line says how many were left out. A chain keeps the final exception and the first causes, at most five. An exception that Python never finished printing has no call path.
 
 Text is one line without control characters or colour codes; `…` marks a masked value or a cut.
 
@@ -42,7 +45,7 @@ HTTP status codes, exception types, logger names, module paths, short numbers, e
 
 The root helper masks before the text leaves its process. The unprivileged agent does not trust it: length, encoding, control characters and the shape of every field are checked and the text is masked again on arrival, before recording and before export. If any check fails, the error is still sent with only its source and code. Kernel and Docker daemon facts never carry text. The rest of a line that Docker split (over 16 KiB) is sent without text, because it can start inside a secret.
 
-Docker writes each traceback line as its own row, and a traceback can span two polls. Each reader therefore holds at most one error: its masked text and two frame locations, never the traceback. The error is sent when its traceback ends, another record or error starts, or the file is truncated, rotated or removed; after the file has been quiet for two seconds; or at the latest at the end of the next poll, about ten seconds later. It keeps its original time. Chained exceptions report the last one. Another output stream of the same container does not end a traceback. The error that waits counts towards the 16 of the poll that read it.
+Docker writes each traceback line as its own row, and a traceback can span two polls. Each reader therefore holds at most one error: its masked text, the bounded call path and two frame locations, never a source line. Each call is masked as it is read. The error is sent when its traceback ends, another record or error starts, or the file is truncated, rotated or removed; after the file has been quiet for two seconds; or at the latest at the end of the next poll, about ten seconds later. It keeps its original time. Of chained exceptions, the last one gives the error its type, message and location. Another output stream of the same container does not end a traceback. The error that waits counts towards the 16 of the poll that read it.
 
 ### Celery, PostgreSQL and Redis
 

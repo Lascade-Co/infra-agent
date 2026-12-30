@@ -353,7 +353,8 @@ func TestRequestsUseTheRemainingAllowance(t *testing.T) {
 func TestErrorLogCarriesItsMaskedMessage(t *testing.T) {
 	f := &fake{}
 	e := exporter(t, f)
-	attrs := map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "t1", "message": "ERROR cart user_id=7", "exception": "shop.errors.Empty", "detail": "for jo@example.com", "file": "cart/views.py", "line": "42", "function": "get"}
+	attrs := map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "t1", "message": "ERROR cart user_id=7", "exception": "shop.errors.Empty", "detail": "for jo@example.com", "file": "cart/views.py", "line": "42", "function": "get",
+		"trace": "Traceback (most recent call last):\n  File \"cart/views.py\", line 42, in get\nshop.errors.Empty: for jo@example.com"}
 	logs := []recording.RedactedRecord{
 		{Kind: "log", At: epoch.UnixMilli(), Attrs: attrs},
 		{Kind: "log", At: epoch.UnixMilli(), Attrs: map[string]string{"source": "container_logs", "code": "error", "workload": "shop/web", "taskId": "t1", "message": "ERROR alone"}},
@@ -377,12 +378,13 @@ func TestErrorLogCarriesItsMaskedMessage(t *testing.T) {
 		}
 	}
 	got := records.At(0).Attributes().AsRaw()
-	for k, want := range map[string]any{"infra.source": "container_logs", "infra.code": "error", "infra.workload": "shop/web", "infra.task_id": "t1", "exception.type": "shop.errors.Empty", "code.file.path": "cart/views.py", "code.line.number": int64(42), "code.function.name": "get"} {
+	for k, want := range map[string]any{"infra.source": "container_logs", "infra.code": "error", "infra.workload": "shop/web", "infra.task_id": "t1", "exception.type": "shop.errors.Empty", "code.file.path": "cart/views.py", "code.line.number": int64(42), "code.function.name": "get",
+		"exception.message": "for …", "exception.stacktrace": "Traceback (most recent call last):\n  File \"cart/views.py\", line 42, in get\nshop.errors.Empty: for …"} {
 		if got[k] != want {
 			t.Errorf("%s = %v, want %v", k, got[k], want)
 		}
 	}
-	if len(got) != 8 || records.At(1).Attributes().Len() != 4 {
+	if len(got) != 10 || records.At(1).Attributes().Len() != 4 {
 		t.Errorf("unexpected attributes: %v", got)
 	}
 }

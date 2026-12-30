@@ -98,6 +98,20 @@ Traceback (most recent call last):
     obj.save(force_insert=True, using=self.db)
 django.db.utils.IntegrityError: duplicate key for jo@example.com
 `
+
+// The same calls without source lines, private values and the row that failed.
+const chainTrace = `Traceback (most recent call last):
+  File "/site-packages/django/db/backends/utils.py", line 105, in _execute
+psycopg.errors.UniqueViolation: duplicate key value violates unique constraint "accounts_user_email_key"
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/site-packages/django/core/handlers/exception.py", line 55, in inner
+  File "shop/accounts/views.py", line 42, in post
+  File "/site-packages/django/db/models/query.py", line 679, in create
+django.db.utils.IntegrityError: duplicate key for …`
+
 const chainBody = `ERROR django.request Internal Server Error: /signup/?… | django.db.utils.IntegrityError: duplicate key for … at shop/accounts/views.py:42 in post`
 
 func TestTracebackBecomesOneError(t *testing.T) {
@@ -108,6 +122,9 @@ func TestTracebackBecomesOneError(t *testing.T) {
 	l := logs[0]
 	if l.At != at.UnixMilli() || l.Exception != "django.db.utils.IntegrityError" || l.File != "shop/accounts/views.py" || l.Line != 42 || l.Function != "post" {
 		t.Fatalf("lost evidence: %+v", l)
+	}
+	if l.Trace != chainTrace {
+		t.Fatalf("call path:\n%s", l.Trace)
 	}
 	c.want()
 }
@@ -120,8 +137,8 @@ func TestTracebackAcrossPolls(t *testing.T) {
 		c.stderr(strings.Join(lines[:cut], ""))
 		c.want()
 		c.stderr(strings.Join(lines[cut:], "") + "INFO next\n")
-		if logs := c.want(chainBody); logs[0].At != at.UnixMilli() {
-			t.Fatal("event time replaced by the time it was sent")
+		if logs := c.want(chainBody); logs[0].At != at.UnixMilli() || logs[0].Trace != chainTrace {
+			t.Fatal("event time replaced by the time it was sent, or lost calls")
 		}
 	}
 }
@@ -228,13 +245,13 @@ func TestPendingMemoryIsBounded(t *testing.T) {
 	c.stderr("ERROR " + strings.Repeat("a b ", 1000) + "\nTraceback (most recent call last):\n" + strings.Repeat("  File \"/app/a.py\", line 1, in f\n    "+strings.Repeat("y", 500)+"\n", 30))
 	c.poll()
 	p := c.tail.pending
-	if p == nil || len(p.log.Message) > maxText || len(p.app.file)+len(p.last.file)+len(p.app.function)+len(p.last.function) > 4*maxRaw {
+	if p == nil || len(p.log.Message) > maxText || len(p.app.file)+len(p.last.file)+len(p.app.function)+len(p.last.function) > 4*maxRaw || p.calls.size > maxFrames || len(p.calls.calls) > 100 {
 		t.Fatalf("unbounded: %+v", p)
 	}
 }
 
 func TestCleanFallsBackToTheCode(t *testing.T) {
-	good := Text{Message: "ERROR failed", Exception: "a.B", Detail: "why", File: "a/b.py", Line: 3, Function: "f"}
+	good := Text{Message: "ERROR failed", Exception: "a.B", Detail: "why", File: "a/b.py", Line: 3, Function: "f", Trace: chainTrace}
 	base := Log{At: 5, Source: "container_logs", Code: "error", Text: good}
 	if base.Clean() != base || base.Body() != "ERROR failed | a.B: why at a/b.py:3 in f" {
 		t.Fatalf("changed valid text: %+v", base.Clean())
@@ -253,6 +270,11 @@ func TestCleanFallsBackToTheCode(t *testing.T) {
 		"path":       func(l *Log) { l.File = "a\"b.py" },
 		"function":   func(l *Log) { l.Function = "f()" },
 		"line":       func(l *Log) { l.Line = -1 },
+		"trace":      func(l *Log) { l.Trace += "\n    raise ValueError(password)" },
+		"trace path": func(l *Log) { l.Trace = tracebackStart + "\n  File \"/a?b=c.py\", line 1, in f\nE" },
+		"trace line": func(l *Log) { l.Trace = tracebackStart + "\n  File \"a.py\", line 0, in f\nE" },
+		"long trace": func(l *Log) { l.Trace = strings.Repeat("a\n", MaxTrace) },
+		"only trace": func(l *Log) { l.Exception, l.Detail = "", "" },
 		"no message": func(l *Log) { l.Message = "" },
 		"kernel":     func(l *Log) { l.Source, l.Code = "kernel", "host_oom" },
 	} {
@@ -265,7 +287,8 @@ func TestCleanFallsBackToTheCode(t *testing.T) {
 	}
 	unmasked := base
 	unmasked.Message, unmasked.Detail = "mail jo@example.com", "password=abc"
-	if got := unmasked.Clean(); got.Message != "mail …" || got.Detail != "password=…" {
+	unmasked.Trace = tracebackStart + "\n  File \"/home/jo/a.py\", line 1, in f\nE: password=abc"
+	if got := unmasked.Clean(); got.Message != "mail …" || got.Detail != "password=…" || got.Trace != tracebackStart+"\n  File \"/home/…/a.py\", line 1, in f\nE: password=…" {
 		t.Errorf("not masked again: %+v", got)
 	}
 }
@@ -300,6 +323,7 @@ func BenchmarkPollNoisyTracebacks(b *testing.B) {
 // Whatever a container prints, a sent error is valid, clean and stable.
 func FuzzTraceback(f *testing.F) {
 	f.Add(chain)
+	f.Add("ERROR a\n" + tracebackStart + "\n  File \"/usr/lib64/python3.12/a.py\", line 7, in f\n  [Previous line repeated 9 more times]\n  File \"<frozen a>\", line 1, in b\nE: x=1\n" + cause + "\n" + tracebackStart + "\n  File \"b\", line 1\nF\n")
 	f.Add("[ERROR] a\n" + tracebackStart + "\n  File \"\\\", line 0\nA\n\x1b[0m\n" + handling + "\n")
 	f.Fuzz(func(t *testing.T, text string) {
 		var p *pending
